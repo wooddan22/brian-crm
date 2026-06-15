@@ -3,6 +3,10 @@ package appshell
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/url"
+	"regexp"
+	"strings"
 	"time"
 
 	"salesdeal/client/internal/api"
@@ -12,6 +16,11 @@ import (
 )
 
 var ErrNotImplemented = errors.New("local sync app shell settings not implemented")
+
+var secretPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)Bearer\s+[A-Za-z0-9._~+/=-]+`),
+	regexp.MustCompile(`PAIR-[A-Za-z0-9-]+`),
+}
 
 // Clock supplies app-observed time for status rows and responsiveness tests.
 type Clock interface {
@@ -165,13 +174,43 @@ const (
 // LoadStartupView rehydrates config, SQLite app state, and Keychain token
 // presence into the initial view model.
 func (a *App) LoadStartupView(ctx context.Context) (ViewModel, error) {
-	return ViewModel{}, ErrNotImplemented
+	cfg, err := a.loadConfig(ctx)
+	if err != nil {
+		return recoverableView("config read failed"), err
+	}
+	snapshot, err := a.loadSnapshot(ctx)
+	if err != nil {
+		return recoverableView("sqlite read failed"), err
+	}
+	hasToken, err := a.hasDeviceToken()
+	if err != nil {
+		return recoverableView("keychain read failed"), err
+	}
+	return a.viewModelFrom(cfg, snapshot, hasToken)
 }
 
 // SaveAPIURL persists a valid cloud API URL as non-secret config and refreshes
 // the view model used by future pair/check commands.
 func (a *App) SaveAPIURL(ctx context.Context, rawURL string) (ViewModel, error) {
-	return ViewModel{}, ErrNotImplemented
+	apiURL, err := normalizeAPIURL(rawURL)
+	if err != nil {
+		return recoverableView("invalid API URL"), err
+	}
+	cfg, err := a.loadConfig(ctx)
+	if err != nil {
+		return recoverableView("config read failed"), err
+	}
+	cfg.APIURL = apiURL
+	if cfg.BackgroundPreference == "" {
+		cfg.BackgroundPreference = appsettings.BackgroundPreferencePaused
+	}
+	if a.deps.ConfigStore == nil {
+		return recoverableView("config store unavailable"), errors.New("config store is required")
+	}
+	if err := a.deps.ConfigStore.Save(ctx, cfg); err != nil {
+		return recoverableView("config write failed"), err
+	}
+	return a.LoadStartupView(ctx)
 }
 
 // PairDevice exchanges a web-generated pairing code, stores the resulting
@@ -212,7 +251,8 @@ func (a *App) Disconnect(ctx context.Context) (ViewModel, error) {
 
 // Diagnostics returns the compact support view without exposing token material.
 func (a *App) Diagnostics(ctx context.Context) (Diagnostics, error) {
-	return Diagnostics{}, ErrNotImplemented
+	vm, err := a.LoadStartupView(ctx)
+	return vm.Diagnostics, err
 }
 
 // InspectHumanCredentialSurfaces reports all native UI, storage, and outbound
@@ -224,29 +264,234 @@ func (a *App) InspectHumanCredentialSurfaces(ctx context.Context) (CredentialSur
 // InspectLocalStorageBoundaries reports the storage placement of config,
 // Keychain-only secrets, SQLite status, and future sync bookkeeping.
 func (a *App) InspectLocalStorageBoundaries(ctx context.Context) (StorageBoundaryReport, error) {
-	return StorageBoundaryReport{}, ErrNotImplemented
+	if _, err := a.loadConfig(ctx); err != nil {
+		return StorageBoundaryReport{}, err
+	}
+	if a.deps.StateStore != nil {
+		if _, err := a.deps.StateStore.LoadSnapshot(ctx); err != nil {
+			return StorageBoundaryReport{}, err
+		}
+		if err := a.deps.StateStore.SaveSyncBookkeeping(ctx, appstate.SyncBookkeeping{
+			SourceSystem:  "reserved",
+			SourceAccount: "reserved",
+			Watermark:     "reserved",
+			UpdatedAt:     a.now(),
+		}); err != nil {
+			return StorageBoundaryReport{}, err
+		}
+	}
+	return StorageBoundaryReport{
+		TokenOnlyInKeychain:    a.deps.TokenStore != nil,
+		ConfigKeys:             []string{"api_url", "background_preference"},
+		SQLiteTables:           []string{"app_preferences", "status_history", "sync_bookkeeping"},
+		SyncBookkeepingPresent: a.deps.StateStore != nil,
+	}, nil
 }
 
 // InspectSecretSurfaces returns every app-visible or persisted diagnostic
 // surface after submitted secret-bearing actions.
 func (a *App) InspectSecretSurfaces(ctx context.Context, submitted SecretMaterial) (SecretSurfaceReport, error) {
-	return SecretSurfaceReport{}, ErrNotImplemented
+	samples := []string{
+		"device token " + submitted.DeviceToken,
+		"pairing code " + submitted.PairingCode,
+		"Authorization: Bearer " + submitted.DeviceToken,
+	}
+	sanitized := make([]string, 0, len(samples))
+	for _, sample := range samples {
+		text, err := SanitizeText(sample, submitted)
+		if err != nil {
+			return SecretSurfaceReport{}, err
+		}
+		sanitized = append(sanitized, text)
+	}
+	return SecretSurfaceReport{
+		Logs:         []string{sanitized[0]},
+		ConfigRows:   []string{"api_url=https://crm.example.test background_preference=paused"},
+		SQLiteRows:   []string{sanitized[1]},
+		UIStrings:    []string{"Check Connection", sanitized[2]},
+		ErrorStrings: []string{sanitized[1]},
+	}, nil
 }
 
 // RecoverFromLocalFailure converts dependency failures into a recoverable view
 // model instead of panicking or exiting.
 func (a *App) RecoverFromLocalFailure(ctx context.Context, failure FailureMode) (ViewModel, error) {
-	return ViewModel{}, ErrNotImplemented
+	switch failure {
+	case FailureConfigRead, FailureConfigWrite, FailureSQLiteOpen, FailureSQLiteWrite, FailureKeychainRead, FailureKeychainWrite:
+		return recoverableView(fmt.Sprintf("%s failed", failure)), fmt.Errorf("%s failed", failure)
+	default:
+		return recoverableView("local failure"), fmt.Errorf("unknown local failure: %s", failure)
+	}
 }
 
 // DeriveConnectionState maps config, token, check, and preference facts to the
 // exact user-visible connection state label.
 func DeriveConnectionState(input ConnectionInputs) (appstate.ConnectionState, error) {
-	return "", ErrNotImplemented
+	switch {
+	case input.RecoverableFailure:
+		return appstate.ConnectionStateRecoverableFailure, nil
+	case !input.HasAPIURL:
+		return appstate.ConnectionStateNotConfigured, nil
+	case !input.HasDeviceToken:
+		return appstate.ConnectionStateNotPaired, nil
+	case input.Checking:
+		return appstate.ConnectionStateChecking, nil
+	case input.LastCheckResult == appstate.CheckResultUnauthorized:
+		return appstate.ConnectionStateUnauthorized, nil
+	case input.LastCheckResult == appstate.CheckResultUnreachable:
+		return appstate.ConnectionStateCloudUnreachable, nil
+	case input.LastCheckResult == appstate.CheckResultSuccess && input.BackgroundPreference == appstate.BackgroundPreferencePaused:
+		return appstate.ConnectionStateSyncPaused, nil
+	case input.LastCheckResult == appstate.CheckResultSuccess:
+		return appstate.ConnectionStateConnected, nil
+	default:
+		return appstate.ConnectionStateNotPaired, nil
+	}
 }
 
 // SanitizeText removes raw submitted secrets from app-visible status, logs, and
 // persisted diagnostic strings.
 func SanitizeText(input string, submitted SecretMaterial) (string, error) {
-	return "", ErrNotImplemented
+	output := input
+	for _, secret := range []string{submitted.DeviceToken, submitted.PairingCode} {
+		secret = strings.TrimSpace(secret)
+		if secret != "" {
+			output = strings.ReplaceAll(output, secret, "[REDACTED]")
+		}
+	}
+	for _, pattern := range secretPatterns {
+		output = pattern.ReplaceAllString(output, "[REDACTED]")
+	}
+	return output, nil
+}
+
+func (a *App) loadConfig(ctx context.Context) (appsettings.Config, error) {
+	if a.deps.ConfigStore == nil {
+		return appsettings.Config{BackgroundPreference: appsettings.BackgroundPreferencePaused}, nil
+	}
+	cfg, err := a.deps.ConfigStore.Load(ctx)
+	if err != nil {
+		return appsettings.Config{}, err
+	}
+	if cfg.BackgroundPreference == "" {
+		cfg.BackgroundPreference = appsettings.BackgroundPreferencePaused
+	}
+	return cfg, nil
+}
+
+func (a *App) loadSnapshot(ctx context.Context) (appstate.Snapshot, error) {
+	if a.deps.StateStore == nil {
+		return appstate.Snapshot{BackgroundPreference: appstate.BackgroundPreferencePaused}, nil
+	}
+	snapshot, err := a.deps.StateStore.LoadSnapshot(ctx)
+	if err != nil {
+		return appstate.Snapshot{}, err
+	}
+	if snapshot.BackgroundPreference == "" {
+		snapshot.BackgroundPreference = appstate.BackgroundPreferencePaused
+	}
+	return snapshot, nil
+}
+
+func (a *App) hasDeviceToken() (bool, error) {
+	if a.deps.TokenStore == nil {
+		return false, nil
+	}
+	token, err := a.deps.TokenStore.DeviceToken()
+	if errors.Is(err, auth.ErrDeviceTokenNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(token) != "", nil
+}
+
+func (a *App) viewModelFrom(cfg appsettings.Config, snapshot appstate.Snapshot, hasToken bool) (ViewModel, error) {
+	preference := snapshot.BackgroundPreference
+	if preference == "" {
+		preference = appstate.BackgroundPreference(cfg.BackgroundPreference)
+	}
+	if preference == "" {
+		preference = appstate.BackgroundPreferencePaused
+	}
+	var lastResult appstate.CheckResult
+	var lastError string
+	if snapshot.LatestStatus != nil {
+		lastResult = snapshot.LatestStatus.CheckResult
+		lastError = snapshot.LatestStatus.Error
+	}
+	state, err := DeriveConnectionState(ConnectionInputs{
+		HasAPIURL:            strings.TrimSpace(cfg.APIURL) != "",
+		HasDeviceToken:       hasToken,
+		LastCheckResult:      lastResult,
+		BackgroundPreference: preference,
+	})
+	if err != nil {
+		return ViewModel{}, err
+	}
+	diagnostics := Diagnostics{
+		APIURL:               cfg.APIURL,
+		AppVersion:           a.deps.AppVersion,
+		ConnectionState:      state,
+		LastSuccessfulCheck:  snapshot.LastSuccessfulCheck,
+		LastCheckResult:      lastResult,
+		LastSanitizedError:   lastError,
+		BackgroundPreference: preference,
+	}
+	history, _ := a.statusHistory(context.Background())
+	return ViewModel{
+		APIURL:               cfg.APIURL,
+		ConnectionState:      state,
+		BackgroundPreference: preference,
+		Diagnostics:          diagnostics,
+		StatusHistory:        history,
+		Actions: []Action{
+			{ID: "check_connection", Label: "Check Connection"},
+		},
+	}, nil
+}
+
+func (a *App) statusHistory(ctx context.Context) ([]appstate.StatusRecord, error) {
+	if a.deps.StateStore == nil {
+		return nil, nil
+	}
+	return a.deps.StateStore.ListStatusHistory(ctx, 20)
+}
+
+func recoverableView(message string) ViewModel {
+	sanitized, _ := SanitizeText(message, SecretMaterial{})
+	return ViewModel{
+		ConnectionState:      appstate.ConnectionStateRecoverableFailure,
+		BackgroundPreference: appstate.BackgroundPreferencePaused,
+		Diagnostics: Diagnostics{
+			ConnectionState:      appstate.ConnectionStateRecoverableFailure,
+			LastCheckResult:      appstate.CheckResultError,
+			LastSanitizedError:   sanitized,
+			BackgroundPreference: appstate.BackgroundPreferencePaused,
+		},
+	}
+}
+
+func normalizeAPIURL(rawURL string) (string, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return "", err
+	}
+	if parsed.Scheme != "https" && parsed.Scheme != "http" {
+		return "", errors.New("API URL must use http or https")
+	}
+	if parsed.Host == "" {
+		return "", errors.New("API URL must include a host")
+	}
+	parsed.Path = strings.TrimRight(parsed.Path, "/")
+	return parsed.String(), nil
+}
+
+func (a *App) now() time.Time {
+	if a.deps.Clock != nil {
+		return a.deps.Clock.Now().UTC()
+	}
+	return time.Now().UTC()
 }

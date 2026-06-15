@@ -16,7 +16,16 @@
 - Scaffold and implementation plan files exist with the expected AC map and good-red scaffold note; markdown status checkboxes were not flipped, so this run treats the current user request as approval to proceed against the fixed envelope.
 
 ## Phase results
+- phase: Phase 1 - Local Persistence And Startup State
+  status: complete
+  acs_closed: AC-1
+  partial: AC-5, AC-13, AC-14, AC-16
+  tests:
+    - `go test ./client/...` passed
+    - `LOCAL_SYNC_APP_SHELL_SETTINGS_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC1|TestAC5|TestAC13|TestAC14|TestAC16'` passed
+  notes: Added file-backed non-secret config, SQLite app-state persistence, startup rehydration, redaction helpers, Phase 1 acceptance coverage, and cached SQLite driver dependency.
 
 ## Soft flags
+none
 
 ## Hard ejects
