@@ -221,9 +221,11 @@ func TestCheckConnectionSanitizesCloudErrors(t *testing.T) {
 }
 
 type fakeDeviceConnectionClient struct {
-	status api.DeviceConnectionStatus
-	err    error
-	calls  int
+	status      api.DeviceConnectionStatus
+	err         error
+	revokeErr   error
+	calls       int
+	revokeCalls int
 }
 
 func (c *fakeDeviceConnectionClient) CheckDeviceConnection(ctx context.Context) (api.DeviceConnectionStatus, error) {
@@ -232,7 +234,8 @@ func (c *fakeDeviceConnectionClient) CheckDeviceConnection(ctx context.Context) 
 }
 
 func (c *fakeDeviceConnectionClient) RevokeCurrentDevice(ctx context.Context) error {
-	return nil
+	c.revokeCalls++
+	return c.revokeErr
 }
 
 type recordingForbiddenSyncSentinel struct {

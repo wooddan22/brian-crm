@@ -487,18 +487,106 @@ func TestAC10StopSavesPausedPreferenceWithoutClearingURLOrToken(t *testing.T) {
 
 func TestAC11DisconnectOnlineRevokesCloudDeviceDeletesTokenAndShowsNotPaired(t *testing.T) {
 	requireLocalSyncScaffoldAcceptance(t)
-	t.Skip("pending: AC-11 disconnect flow completes in Phase 6")
 
-	_, err := newScaffoldApp().Disconnect(context.Background())
-	expectGoodRed(t, err)
+	ctx := context.Background()
+	var sawRevoke bool
+	var authorization string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete {
+			t.Fatalf("method = %s, want DELETE", r.Method)
+		}
+		if r.URL.Path != "/api/sync-devices/current" {
+			t.Fatalf("path = %s, want device revoke endpoint", r.URL.Path)
+		}
+		sawRevoke = true
+		authorization = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	config := appsettings.NewFileStore(filepath.Join(dir, "config.json"))
+	state := appstate.NewSQLiteStore(filepath.Join(dir, "app-state.sqlite"))
+	tokens := &phase1TokenStore{token: "raw-device-token"}
+	if err := config.Save(ctx, appsettings.Config{APIURL: server.URL, BackgroundPreference: appsettings.BackgroundPreferencePaused}); err != nil {
+		t.Fatalf("config Save() error = %v", err)
+	}
+	if err := state.SaveBackgroundPreference(ctx, appstate.BackgroundPreferenceEnabled); err != nil {
+		t.Fatalf("SaveBackgroundPreference() error = %v", err)
+	}
+	app := appshell.NewApp(appshell.Dependencies{ConfigStore: config, StateStore: state, TokenStore: tokens})
+
+	vm, err := app.Disconnect(ctx)
+	if err != nil {
+		t.Fatalf("Disconnect() error = %v", err)
+	}
+	if !sawRevoke {
+		t.Fatalf("cloud revoke endpoint was not called")
+	}
+	if authorization != "Bearer raw-device-token" {
+		t.Fatalf("Authorization = %q, want device bearer token", authorization)
+	}
+	if tokens.token != "" || tokens.deleteCalls != 1 {
+		t.Fatalf("token=%q deleteCalls=%d, want deleted token", tokens.token, tokens.deleteCalls)
+	}
+	if vm.ConnectionState != appstate.ConnectionStateNotPaired {
+		t.Fatalf("ConnectionState = %q, want not paired", vm.ConnectionState)
+	}
+	history, err := state.ListStatusHistory(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListStatusHistory() error = %v", err)
+	}
+	if len(history) == 0 || history[0].Kind != appstate.StatusKindDisconnect || history[0].CheckResult != appstate.CheckResultSuccess {
+		t.Fatalf("latest status = %#v, want successful disconnect", history)
+	}
+	if strings.Contains(history[0].Message, "raw-device-token") || strings.Contains(history[0].Error, "raw-device-token") {
+		t.Fatalf("disconnect status leaked token: %#v", history[0])
+	}
 }
 
 func TestAC12DisconnectOfflineStillDeletesTokenAndRecordsRevocationFailure(t *testing.T) {
 	requireLocalSyncScaffoldAcceptance(t)
-	t.Skip("pending: AC-12 disconnect flow completes in Phase 6")
 
-	_, err := newScaffoldApp().Disconnect(context.Background())
-	expectGoodRed(t, err)
+	ctx := context.Background()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "offline for raw-device-token", http.StatusServiceUnavailable)
+	}))
+	server.Close()
+
+	dir := t.TempDir()
+	config := appsettings.NewFileStore(filepath.Join(dir, "config.json"))
+	state := appstate.NewSQLiteStore(filepath.Join(dir, "app-state.sqlite"))
+	tokens := &phase1TokenStore{token: "raw-device-token"}
+	if err := config.Save(ctx, appsettings.Config{APIURL: server.URL, BackgroundPreference: appsettings.BackgroundPreferencePaused}); err != nil {
+		t.Fatalf("config Save() error = %v", err)
+	}
+	app := appshell.NewApp(appshell.Dependencies{ConfigStore: config, StateStore: state, TokenStore: tokens})
+
+	vm, err := app.Disconnect(ctx)
+	if err != nil {
+		t.Fatalf("Disconnect() error = %v", err)
+	}
+	if tokens.token != "" || tokens.deleteCalls != 1 {
+		t.Fatalf("token=%q deleteCalls=%d, want deleted token", tokens.token, tokens.deleteCalls)
+	}
+	if vm.ConnectionState != appstate.ConnectionStateNotPaired {
+		t.Fatalf("ConnectionState = %q, want not paired", vm.ConnectionState)
+	}
+	history, err := state.ListStatusHistory(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListStatusHistory() error = %v", err)
+	}
+	if len(history) == 0 || history[0].Kind != appstate.StatusKindDisconnect || history[0].CheckResult != appstate.CheckResultUnreachable {
+		t.Fatalf("latest status = %#v, want disconnect revocation failure", history)
+	}
+	if history[0].Error == "" {
+		t.Fatalf("latest status error = empty, want revocation failure")
+	}
+	for _, surface := range []string{history[0].Message, history[0].Error, vm.Diagnostics.LastSanitizedError} {
+		if strings.Contains(surface, "raw-device-token") {
+			t.Fatalf("disconnect leaked token: %q", surface)
+		}
+	}
 }
 
 func TestAC13AppRestartReloadsLocalStateAndChecksKeychainTokenPresence(t *testing.T) {
@@ -736,11 +824,12 @@ func newPhase2PairingAcceptanceAppWithTokenStore(t *testing.T, apiURL string, to
 }
 
 type phase1TokenStore struct {
-	token     string
-	saveErr   error
-	readErr   error
-	deleteErr error
-	saveCalls int
+	token       string
+	saveErr     error
+	readErr     error
+	deleteErr   error
+	saveCalls   int
+	deleteCalls int
 }
 
 func (s *phase1TokenStore) SaveDeviceToken(token string) error {
@@ -763,6 +852,7 @@ func (s *phase1TokenStore) DeviceToken() (string, error) {
 }
 
 func (s *phase1TokenStore) DeleteDeviceToken() error {
+	s.deleteCalls++
 	if s.deleteErr != nil {
 		return s.deleteErr
 	}

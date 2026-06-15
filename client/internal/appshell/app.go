@@ -383,7 +383,56 @@ func (a *App) StopBackgroundSync(ctx context.Context) (ViewModel, error) {
 // Disconnect attempts device self-revocation when reachable, deletes the local
 // Keychain token regardless of revocation success, and records sanitized status.
 func (a *App) Disconnect(ctx context.Context) (ViewModel, error) {
-	return ViewModel{}, ErrNotImplemented
+	cfg, err := a.loadConfig(ctx)
+	if err != nil {
+		return recoverableView("config read failed"), err
+	}
+	token, hasToken, err := a.deviceToken()
+	if err != nil {
+		return recoverableView("keychain read failed"), err
+	}
+	secrets := SecretMaterial{DeviceToken: token}
+
+	var revokeErr error
+	if strings.TrimSpace(cfg.APIURL) != "" && hasToken {
+		revokeErr = a.deviceClient(cfg.APIURL).RevokeCurrentDevice(ctx)
+	}
+
+	if err := a.deleteDeviceToken(); err != nil {
+		sanitizedErr, sanitizeErr := SanitizeText("disconnect failed: unable to delete device token", secrets)
+		if sanitizeErr != nil {
+			return recoverableView("disconnect token deletion failed"), sanitizeErr
+		}
+		return recoverableView(sanitizedErr), errors.New(sanitizedErr)
+	}
+
+	result := disconnectCheckResult(revokeErr)
+	statusError := ""
+	message := "Disconnected this device"
+	if revokeErr != nil {
+		message = "Disconnected locally; cloud revocation failed"
+		statusError, err = SanitizeText(revokeErr.Error(), secrets)
+		if err != nil {
+			return recoverableView("disconnect error sanitization failed"), err
+		}
+	}
+	message, err = SanitizeText(message, secrets)
+	if err != nil {
+		return recoverableView("disconnect message sanitization failed"), err
+	}
+	if err := a.appendStatus(ctx, appstate.StatusRecord{
+		ID:              a.statusID("disconnect"),
+		Kind:            appstate.StatusKindDisconnect,
+		ConnectionState: appstate.ConnectionStateNotPaired,
+		CheckResult:     result,
+		Message:         message,
+		Error:           statusError,
+		OccurredAt:      a.now(),
+	}); err != nil {
+		return recoverableView("sqlite write failed"), err
+	}
+
+	return a.LoadStartupView(ctx)
 }
 
 // Diagnostics returns the compact support view without exposing token material.
@@ -554,6 +603,16 @@ func (a *App) deviceToken() (string, bool, error) {
 	}
 	token = strings.TrimSpace(token)
 	return token, token != "", nil
+}
+
+func (a *App) deleteDeviceToken() error {
+	if a.deps.TokenStore == nil {
+		return nil
+	}
+	if err := a.deps.TokenStore.DeleteDeviceToken(); err != nil && !errors.Is(err, auth.ErrDeviceTokenNotFound) {
+		return err
+	}
+	return nil
 }
 
 func (a *App) pairingClient(apiURL string) PairingClient {
@@ -781,6 +840,19 @@ func mapConnectionCheck(status api.DeviceConnectionStatus, checkErr error, prefe
 		return appstate.CheckResultError, appstate.ConnectionStateCloudUnreachable
 	default:
 		return appstate.CheckResultError, appstate.ConnectionStateCloudUnreachable
+	}
+}
+
+func disconnectCheckResult(revokeErr error) appstate.CheckResult {
+	switch {
+	case revokeErr == nil:
+		return appstate.CheckResultSuccess
+	case errors.Is(revokeErr, api.ErrDeviceUnauthorized):
+		return appstate.CheckResultUnauthorized
+	case errors.Is(revokeErr, api.ErrCloudUnreachable):
+		return appstate.CheckResultUnreachable
+	default:
+		return appstate.CheckResultError
 	}
 }
 
