@@ -371,13 +371,13 @@ func (a *App) CheckConnectionWithin(ctx context.Context, maxAppLatency time.Dura
 // StartBackgroundSync saves ready/enabled background intent without starting a
 // real scheduler or local extraction.
 func (a *App) StartBackgroundSync(ctx context.Context) (ViewModel, error) {
-	return ViewModel{}, ErrNotImplemented
+	return a.saveBackgroundPreference(ctx, appstate.BackgroundPreferenceEnabled)
 }
 
 // StopBackgroundSync saves paused background intent without clearing API URL,
 // deleting the device token, or revoking the cloud device.
 func (a *App) StopBackgroundSync(ctx context.Context) (ViewModel, error) {
-	return ViewModel{}, ErrNotImplemented
+	return a.saveBackgroundPreference(ctx, appstate.BackgroundPreferencePaused)
 }
 
 // Disconnect attempts device self-revocation when reachable, deletes the local
@@ -635,6 +635,34 @@ func (a *App) appendStatus(ctx context.Context, record appstate.StatusRecord) er
 	return a.deps.StateStore.AppendStatus(ctx, record)
 }
 
+func (a *App) saveBackgroundPreference(ctx context.Context, preference appstate.BackgroundPreference) (ViewModel, error) {
+	if preference == "" {
+		preference = appstate.BackgroundPreferencePaused
+	}
+	if err := a.assertForbiddenSyncIdle(); err != nil {
+		return recoverableView("forbidden sync dependency was called"), err
+	}
+	cfg, err := a.loadConfig(ctx)
+	if err != nil {
+		return recoverableView("config read failed"), err
+	}
+	cfg.BackgroundPreference = appsettings.BackgroundPreference(preference)
+	if a.deps.ConfigStore != nil {
+		if err := a.deps.ConfigStore.Save(ctx, cfg); err != nil {
+			return recoverableView("config write failed"), err
+		}
+	}
+	if a.deps.StateStore != nil {
+		if err := a.deps.StateStore.SaveBackgroundPreference(ctx, preference); err != nil {
+			return recoverableView("sqlite write failed"), err
+		}
+	}
+	if err := a.assertForbiddenSyncIdle(); err != nil {
+		return recoverableView("forbidden sync dependency was called"), err
+	}
+	return a.LoadStartupView(ctx)
+}
+
 func (a *App) statusID(prefix string) string {
 	return fmt.Sprintf("%s-%d", prefix, a.now().UnixNano())
 }
@@ -692,15 +720,19 @@ func (a *App) viewModelFrom(ctx context.Context, cfg appsettings.Config, snapsho
 		BackgroundPreference: preference,
 	}
 	history, _ := a.statusHistory(ctx)
+	actions := []Action{{ID: "check_connection", Label: "Check Connection"}}
+	if preference == appstate.BackgroundPreferencePaused {
+		actions = append(actions, Action{ID: "start_background_sync", Label: "Start Background Sync"})
+	} else {
+		actions = append(actions, Action{ID: "stop_background_sync", Label: "Stop Background Sync"})
+	}
 	return ViewModel{
 		APIURL:               cfg.APIURL,
 		ConnectionState:      state,
 		BackgroundPreference: preference,
 		Diagnostics:          diagnostics,
 		StatusHistory:        history,
-		Actions: []Action{
-			{ID: "check_connection", Label: "Check Connection"},
-		},
+		Actions:              actions,
 	}, nil
 }
 

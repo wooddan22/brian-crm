@@ -345,12 +345,13 @@ func (s *memoryStateStore) SaveSyncBookkeeping(ctx context.Context, item appstat
 }
 
 type memoryTokenStore struct {
-	token     string
-	err       error
-	saveErr   error
-	readErr   error
-	deleteErr error
-	saveCalls int
+	token       string
+	err         error
+	saveErr     error
+	readErr     error
+	deleteErr   error
+	saveCalls   int
+	deleteCalls int
 }
 
 func (s *memoryTokenStore) SaveDeviceToken(token string) error {
@@ -379,6 +380,7 @@ func (s *memoryTokenStore) DeviceToken() (string, error) {
 }
 
 func (s *memoryTokenStore) DeleteDeviceToken() error {
+	s.deleteCalls++
 	if s.err != nil {
 		return s.err
 	}

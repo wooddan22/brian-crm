@@ -364,16 +364,125 @@ func TestAC8CheckConnectionUpdatesCloudStatusHistoryWithoutScanningOrUploading(t
 func TestAC9StartSavesBackgroundPreferenceWithoutStartingSchedulerOrExtraction(t *testing.T) {
 	requireLocalSyncScaffoldAcceptance(t)
 
-	_, err := newScaffoldApp().StartBackgroundSync(context.Background())
-	expectGoodRed(t, err)
+	ctx := context.Background()
+	dir := t.TempDir()
+	config := appsettings.NewFileStore(filepath.Join(dir, "config.json"))
+	state := appstate.NewSQLiteStore(filepath.Join(dir, "app-state.sqlite"))
+	tokens := &phase1TokenStore{token: "raw-device-token"}
+	sentinel := &acceptanceForbiddenSyncSentinel{}
+	if err := config.Save(ctx, appsettings.Config{APIURL: "https://crm.example.test", BackgroundPreference: appsettings.BackgroundPreferencePaused}); err != nil {
+		t.Fatalf("config Save() error = %v", err)
+	}
+	if err := state.SaveBackgroundPreference(ctx, appstate.BackgroundPreferencePaused); err != nil {
+		t.Fatalf("SaveBackgroundPreference() error = %v", err)
+	}
+	if err := state.AppendStatus(ctx, appstate.StatusRecord{
+		ID:              "last-success",
+		Kind:            appstate.StatusKindCheckFinished,
+		ConnectionState: appstate.ConnectionStateSyncPaused,
+		CheckResult:     appstate.CheckResultSuccess,
+		OccurredAt:      time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC),
+	}); err != nil {
+		t.Fatalf("AppendStatus() error = %v", err)
+	}
+	app := appshell.NewApp(appshell.Dependencies{ConfigStore: config, StateStore: state, TokenStore: tokens, ForbiddenSync: sentinel})
+
+	vm, err := app.StartBackgroundSync(ctx)
+	if err != nil {
+		t.Fatalf("StartBackgroundSync() error = %v", err)
+	}
+
+	saved, err := config.Load(ctx)
+	if err != nil {
+		t.Fatalf("config Load() error = %v", err)
+	}
+	if saved.BackgroundPreference != appsettings.BackgroundPreferenceEnabled {
+		t.Fatalf("config background preference = %q, want enabled", saved.BackgroundPreference)
+	}
+	snapshot, err := state.LoadSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("LoadSnapshot() error = %v", err)
+	}
+	if snapshot.BackgroundPreference != appstate.BackgroundPreferenceEnabled {
+		t.Fatalf("state background preference = %q, want enabled", snapshot.BackgroundPreference)
+	}
+	if vm.BackgroundPreference != appstate.BackgroundPreferenceEnabled {
+		t.Fatalf("view background preference = %q, want enabled", vm.BackgroundPreference)
+	}
+	if vm.ConnectionState != appstate.ConnectionStateConnected {
+		t.Fatalf("ConnectionState = %q, want connected", vm.ConnectionState)
+	}
+	if !hasAcceptanceAction(vm.Actions, "stop_background_sync", "Stop Background Sync") {
+		t.Fatalf("actions = %#v, want Stop Background Sync", vm.Actions)
+	}
+	if sentinel.assertCalls == 0 {
+		t.Fatalf("forbidden sync sentinel was not checked")
+	}
 }
 
 func TestAC10StopSavesPausedPreferenceWithoutClearingURLOrToken(t *testing.T) {
 	requireLocalSyncScaffoldAcceptance(t)
-	t.Skip("pending: AC-10 background Stop command completes in Phase 5")
 
-	_, err := newScaffoldApp().StopBackgroundSync(context.Background())
-	expectGoodRed(t, err)
+	ctx := context.Background()
+	dir := t.TempDir()
+	config := appsettings.NewFileStore(filepath.Join(dir, "config.json"))
+	state := appstate.NewSQLiteStore(filepath.Join(dir, "app-state.sqlite"))
+	tokens := &phase1TokenStore{token: "raw-device-token"}
+	sentinel := &acceptanceForbiddenSyncSentinel{}
+	if err := config.Save(ctx, appsettings.Config{APIURL: "https://crm.example.test", BackgroundPreference: appsettings.BackgroundPreferenceEnabled}); err != nil {
+		t.Fatalf("config Save() error = %v", err)
+	}
+	if err := state.SaveBackgroundPreference(ctx, appstate.BackgroundPreferenceEnabled); err != nil {
+		t.Fatalf("SaveBackgroundPreference() error = %v", err)
+	}
+	if err := state.AppendStatus(ctx, appstate.StatusRecord{
+		ID:              "last-success",
+		Kind:            appstate.StatusKindCheckFinished,
+		ConnectionState: appstate.ConnectionStateConnected,
+		CheckResult:     appstate.CheckResultSuccess,
+		OccurredAt:      time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC),
+	}); err != nil {
+		t.Fatalf("AppendStatus() error = %v", err)
+	}
+	app := appshell.NewApp(appshell.Dependencies{ConfigStore: config, StateStore: state, TokenStore: tokens, ForbiddenSync: sentinel})
+
+	vm, err := app.StopBackgroundSync(ctx)
+	if err != nil {
+		t.Fatalf("StopBackgroundSync() error = %v", err)
+	}
+
+	saved, err := config.Load(ctx)
+	if err != nil {
+		t.Fatalf("config Load() error = %v", err)
+	}
+	if saved.APIURL != "https://crm.example.test" {
+		t.Fatalf("config API URL = %q, want unchanged URL", saved.APIURL)
+	}
+	if saved.BackgroundPreference != appsettings.BackgroundPreferencePaused {
+		t.Fatalf("config background preference = %q, want paused", saved.BackgroundPreference)
+	}
+	snapshot, err := state.LoadSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("LoadSnapshot() error = %v", err)
+	}
+	if snapshot.BackgroundPreference != appstate.BackgroundPreferencePaused {
+		t.Fatalf("state background preference = %q, want paused", snapshot.BackgroundPreference)
+	}
+	if tokens.token != "raw-device-token" {
+		t.Fatalf("device token = %q, want unchanged token", tokens.token)
+	}
+	if vm.BackgroundPreference != appstate.BackgroundPreferencePaused {
+		t.Fatalf("view background preference = %q, want paused", vm.BackgroundPreference)
+	}
+	if vm.ConnectionState != appstate.ConnectionStateSyncPaused {
+		t.Fatalf("ConnectionState = %q, want sync paused", vm.ConnectionState)
+	}
+	if !hasAcceptanceAction(vm.Actions, "start_background_sync", "Start Background Sync") {
+		t.Fatalf("actions = %#v, want Start Background Sync", vm.Actions)
+	}
+	if sentinel.assertCalls == 0 {
+		t.Fatalf("forbidden sync sentinel was not checked")
+	}
 }
 
 func TestAC11DisconnectOnlineRevokesCloudDeviceDeletesTokenAndShowsNotPaired(t *testing.T) {
@@ -676,6 +785,15 @@ type acceptanceForbiddenSyncSentinel struct {
 func (s *acceptanceForbiddenSyncSentinel) AssertNotCalled() error {
 	s.assertCalls++
 	return nil
+}
+
+func hasAcceptanceAction(actions []appshell.Action, id, label string) bool {
+	for _, action := range actions {
+		if action.ID == id && action.Label == label {
+			return true
+		}
+	}
+	return false
 }
 
 func assertNoSecretSurface(t *testing.T, report appshell.SecretSurfaceReport, secrets ...string) {
