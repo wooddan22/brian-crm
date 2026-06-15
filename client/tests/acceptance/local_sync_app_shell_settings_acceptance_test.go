@@ -760,10 +760,31 @@ func TestAC16StorageAndKeychainFailuresProduceRecoverableErrorsWithoutCrash(t *t
 
 func TestAC17NativeUIRemainsCompactBackgroundUtility(t *testing.T) {
 	requireLocalSyncScaffoldAcceptance(t)
-	t.Skip("pending: AC-17 native utility shell completes in Phase 7")
 
-	_, err := (appui.Presenter{App: newScaffoldApp()}).Render(context.Background())
-	expectGoodRed(t, err)
+	shell, err := (appui.Presenter{App: newScaffoldApp()}).Render(context.Background())
+	if err != nil {
+		t.Fatalf("Render() error = %v", err)
+	}
+	for _, field := range []string{"api_url", "pairing_code", "connection_state", "background_preference"} {
+		if !hasAcceptanceField(shell.Fields, field) {
+			t.Fatalf("fields = %#v, missing compact utility field %q", shell.Fields, field)
+		}
+	}
+	for _, action := range []struct {
+		id    string
+		label string
+	}{
+		{id: "save_api_url", label: "Save API URL"},
+		{id: "pair_device", label: "Pair Device"},
+		{id: "check_connection", label: "Check Connection"},
+		{id: "start_background_sync", label: "Start Background Sync"},
+		{id: "disconnect", label: "Disconnect"},
+	} {
+		if !hasAcceptanceAction(shell.Actions, action.id, action.label) {
+			t.Fatalf("actions = %#v, missing %s/%s", shell.Actions, action.id, action.label)
+		}
+	}
+	assertNoNativeUtilityForbiddenSurface(t, shell)
 }
 
 func requireLocalSyncScaffoldAcceptance(t *testing.T) {
@@ -884,6 +905,57 @@ func hasAcceptanceAction(actions []appshell.Action, id, label string) bool {
 		}
 	}
 	return false
+}
+
+func hasAcceptanceField(fields []appui.Field, id string) bool {
+	for _, field := range fields {
+		if field.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func assertNoNativeUtilityForbiddenSurface(t *testing.T, shell appui.ShellViewModel) {
+	t.Helper()
+	values := []string{shell.Title}
+	for _, field := range shell.Fields {
+		values = append(values, field.ID, field.Label, field.Value)
+	}
+	for _, action := range shell.Actions {
+		values = append(values, action.ID, action.Label)
+	}
+	values = append(values,
+		shell.Diagnostics.APIURL,
+		shell.Diagnostics.DeviceName,
+		shell.Diagnostics.AppVersion,
+		string(shell.Diagnostics.ConnectionState),
+		string(shell.Diagnostics.LastCheckResult),
+		shell.Diagnostics.LastSanitizedError,
+		string(shell.Diagnostics.BackgroundPreference),
+	)
+	values = append(values, shell.ForbiddenViews...)
+	joined := strings.ToLower(strings.Join(values, " "))
+	for _, forbidden := range []string{
+		"username",
+		"password",
+		"cognito",
+		"sync now",
+		"dashboard",
+		"deal",
+		"customer",
+		"conversation",
+		"pipeline",
+		"classification",
+		"review",
+	} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("native utility shell contains forbidden surface %q: %#v", forbidden, shell)
+		}
+	}
+	if len(shell.ForbiddenViews) != 0 {
+		t.Fatalf("ForbiddenViews = %#v, want none", shell.ForbiddenViews)
+	}
 }
 
 func assertNoSecretSurface(t *testing.T, report appshell.SecretSurfaceReport, secrets ...string) {

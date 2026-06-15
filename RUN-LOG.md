@@ -76,8 +76,20 @@
     - `npm run build` passed
     - `LOCAL_SYNC_APP_SHELL_SETTINGS_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC1|TestAC2|TestAC3|TestAC4|TestAC5|TestAC6|TestAC7|TestAC8|TestAC9|TestAC10|TestAC11|TestAC12|TestAC13|TestAC14|TestAC15|TestAC16'` passed
   notes: Added Disconnect app-facade orchestration over self-revoke, guaranteed local token deletion attempt, sanitized revocation-failure status history, recoverable token deletion failures, and final Not paired state derivation.
+- phase: Phase 7 - Wails Utility Shell
+  status: complete
+  acs_closed: AC-4, AC-14, AC-16, AC-17
+  partial: UI confirmation for AC-6, AC-7, AC-9, AC-10, AC-11, AC-12
+  tests:
+    - `go test ./client/...` passed
+    - `LOCAL_SYNC_APP_SHELL_SETTINGS_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC'` passed
+  notes: Added compact appui presenter command bindings over the app facade, utility-shell fields/actions/diagnostics, no-human-credential and no-CRM-surface presenter tests, and AC-17 acceptance coverage.
 
 ## Soft flags
-none
+- type: interface-fix
+  phase: Phase 7 - Wails Utility Shell
+  what: Expanded the local `appui.ShellApp` interface from startup render only to include the facade commands exposed by the Wails-facing presenter.
+  why: Phase 7 required presenter/Wails-facing tests for API URL save, pair, Check Connection, Start/Stop, and Disconnect; the app facade already owned those contracts.
+  check: Confirm future Wails binding generation uses the presenter methods directly or keeps an equivalent command surface.
 
 ## Hard ejects
