@@ -2,11 +2,15 @@ package appshell
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"salesdeal/client/internal/api"
 	"salesdeal/client/internal/appsettings"
 	"salesdeal/client/internal/appstate"
 	"salesdeal/client/internal/auth"
@@ -114,6 +118,164 @@ func TestLoadStartupViewReturnsRecoverableStateForConfigAndSQLiteFailures(t *tes
 	}
 }
 
+func TestPairDeviceExchangesConfiguredAPIURLStoresTokenAndRecordsSuccess(t *testing.T) {
+	ctx := context.Background()
+	var request map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Fatalf("method = %s, want POST", r.Method)
+		}
+		if r.URL.Path != "/api/sync-devices/pairing-codes:exchange" {
+			t.Fatalf("path = %s, want pairing exchange endpoint", r.URL.Path)
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"token":"device-token-secret"}`))
+	}))
+	defer server.Close()
+
+	state := &memoryStateStore{}
+	tokens := &memoryTokenStore{}
+	app := NewApp(Dependencies{
+		ConfigStore:      &memoryConfigStore{cfg: appsettings.Config{APIURL: server.URL, BackgroundPreference: appsettings.BackgroundPreferencePaused}},
+		StateStore:       state,
+		TokenStore:       tokens,
+		MetadataProvider: staticMetadataProvider{metadata: api.DeviceMetadata{Name: "Daniels Mac", Hostname: "daniels-mac", Platform: "darwin", AppVersion: "2.0.0"}},
+		Clock:            fixedClock{at: time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)},
+		AppVersion:       "2.0.0",
+	})
+
+	vm, err := app.PairDevice(ctx, "PAIR-VALID")
+	if err != nil {
+		t.Fatalf("PairDevice() error = %v", err)
+	}
+	if tokens.token != "device-token-secret" {
+		t.Fatalf("saved token = %q, want device token from API response", tokens.token)
+	}
+	if tokens.saveCalls != 1 {
+		t.Fatalf("token save calls = %d, want 1", tokens.saveCalls)
+	}
+	if got := request["code"]; got != "PAIR-VALID" {
+		t.Fatalf("request code = %#v, want submitted pairing code", got)
+	}
+	for _, field := range []string{"name", "hostname", "platform", "app_version"} {
+		if _, ok := request[field]; !ok {
+			t.Fatalf("request = %#v, missing metadata field %q", request, field)
+		}
+	}
+	assertNoHumanCredentialFields(t, keysOf(request))
+	if len(state.history) != 1 {
+		t.Fatalf("status history length = %d, want 1", len(state.history))
+	}
+	record := state.history[0]
+	if record.Kind != appstate.StatusKindPairingSucceeded {
+		t.Fatalf("status kind = %q, want pairing succeeded", record.Kind)
+	}
+	if strings.Contains(record.Message, "PAIR-VALID") || strings.Contains(record.Message, "device-token-secret") {
+		t.Fatalf("success status leaked secret material: %#v", record)
+	}
+	if vm.Diagnostics.LastSanitizedError != "" {
+		t.Fatalf("last sanitized error = %q, want empty", vm.Diagnostics.LastSanitizedError)
+	}
+}
+
+func TestPairDeviceFailureDoesNotSaveTokenAndRecordsSanitizedError(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		body   string
+		code   string
+	}{
+		{name: "invalid", status: http.StatusBadRequest, body: `invalid PAIR-INVALID`, code: "PAIR-INVALID"},
+		{name: "expired", status: http.StatusUnauthorized, body: `expired PAIR-EXPIRED`, code: "PAIR-EXPIRED"},
+		{name: "already used", status: http.StatusConflict, body: `already used PAIR-USED`, code: "PAIR-USED"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, tt.body, tt.status)
+			}))
+			defer server.Close()
+
+			state := &memoryStateStore{}
+			tokens := &memoryTokenStore{}
+			app := NewApp(Dependencies{
+				ConfigStore: &memoryConfigStore{cfg: appsettings.Config{APIURL: server.URL}},
+				StateStore:  state,
+				TokenStore:  tokens,
+			})
+
+			vm, err := app.PairDevice(context.Background(), tt.code)
+			if err == nil {
+				t.Fatalf("PairDevice() error = nil, want pairing failure")
+			}
+			if tokens.saveCalls != 0 || tokens.token != "" {
+				t.Fatalf("token store saveCalls=%d token=%q, want no token saved", tokens.saveCalls, tokens.token)
+			}
+			if len(state.history) != 1 {
+				t.Fatalf("status history length = %d, want 1", len(state.history))
+			}
+			record := state.history[0]
+			if record.Kind != appstate.StatusKindPairingFailed {
+				t.Fatalf("status kind = %q, want pairing failed", record.Kind)
+			}
+			for _, surface := range []string{record.Error, vm.Diagnostics.LastSanitizedError, err.Error()} {
+				if strings.Contains(surface, tt.code) {
+					t.Fatalf("failure surface leaked pairing code %q: %q", tt.code, surface)
+				}
+			}
+		})
+	}
+}
+
+func TestPairDeviceKeychainWriteFailureIsRecoverableAndSanitized(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"token":"device-token-secret"}`))
+	}))
+	defer server.Close()
+
+	state := &memoryStateStore{}
+	tokens := &memoryTokenStore{saveErr: errors.New("keychain unavailable for raw-device-token")}
+	app := NewApp(Dependencies{
+		ConfigStore: &memoryConfigStore{cfg: appsettings.Config{APIURL: server.URL}},
+		StateStore:  state,
+		TokenStore:  tokens,
+	})
+
+	vm, err := app.PairDevice(context.Background(), "PAIR-KEYCHAIN")
+	if err == nil {
+		t.Fatalf("PairDevice() error = nil, want keychain write error")
+	}
+	if vm.ConnectionState != appstate.ConnectionStateRecoverableFailure {
+		t.Fatalf("ConnectionState = %q, want recoverable failure", vm.ConnectionState)
+	}
+	if tokens.token != "" {
+		t.Fatalf("token = %q, want no retained token after failed save", tokens.token)
+	}
+	for _, surface := range []string{err.Error(), vm.Diagnostics.LastSanitizedError, state.history[0].Error} {
+		for _, secret := range []string{"PAIR-KEYCHAIN", "device-token-secret", "raw-device-token"} {
+			if strings.Contains(surface, secret) {
+				t.Fatalf("keychain failure leaked %q: %q", secret, surface)
+			}
+		}
+	}
+}
+
+func TestInspectHumanCredentialSurfacesExcludesUsernamePasswordAndCognitoFields(t *testing.T) {
+	report, err := NewApp(Dependencies{}).InspectHumanCredentialSurfaces(context.Background())
+	if err != nil {
+		t.Fatalf("InspectHumanCredentialSurfaces() error = %v", err)
+	}
+	assertNoHumanCredentialFields(t, report.UIFields)
+	assertNoHumanCredentialFields(t, report.LocalConfigFields)
+	assertNoHumanCredentialFields(t, report.SQLiteFields)
+	assertNoHumanCredentialFields(t, report.KeychainWriteLabels)
+	assertNoHumanCredentialFields(t, report.OutboundRequestFields)
+}
+
 type memoryConfigStore struct {
 	cfg     appsettings.Config
 	saved   appsettings.Config
@@ -140,9 +302,10 @@ func (s *memoryConfigStore) Save(ctx context.Context, cfg appsettings.Config) er
 }
 
 type memoryStateStore struct {
-	snapshot appstate.Snapshot
-	history  []appstate.StatusRecord
-	loadErr  error
+	snapshot  appstate.Snapshot
+	history   []appstate.StatusRecord
+	loadErr   error
+	appendErr error
 }
 
 func (s *memoryStateStore) LoadSnapshot(ctx context.Context) (appstate.Snapshot, error) {
@@ -158,6 +321,9 @@ func (s *memoryStateStore) SaveBackgroundPreference(ctx context.Context, prefere
 }
 
 func (s *memoryStateStore) AppendStatus(ctx context.Context, record appstate.StatusRecord) error {
+	if s.appendErr != nil {
+		return s.appendErr
+	}
 	s.history = append([]appstate.StatusRecord{record}, s.history...)
 	s.snapshot.LatestStatus = &s.history[0]
 	return nil
@@ -175,18 +341,32 @@ func (s *memoryStateStore) SaveSyncBookkeeping(ctx context.Context, item appstat
 }
 
 type memoryTokenStore struct {
-	token string
-	err   error
+	token     string
+	err       error
+	saveErr   error
+	readErr   error
+	deleteErr error
+	saveCalls int
 }
 
 func (s *memoryTokenStore) SaveDeviceToken(token string) error {
+	s.saveCalls++
+	if s.err != nil {
+		return s.err
+	}
+	if s.saveErr != nil {
+		return s.saveErr
+	}
 	s.token = token
-	return s.err
+	return nil
 }
 
 func (s *memoryTokenStore) DeviceToken() (string, error) {
 	if s.err != nil {
 		return "", s.err
+	}
+	if s.readErr != nil {
+		return "", s.readErr
 	}
 	if s.token == "" {
 		return "", auth.ErrDeviceTokenNotFound
@@ -195,6 +375,55 @@ func (s *memoryTokenStore) DeviceToken() (string, error) {
 }
 
 func (s *memoryTokenStore) DeleteDeviceToken() error {
+	if s.err != nil {
+		return s.err
+	}
+	if s.deleteErr != nil {
+		return s.deleteErr
+	}
 	s.token = ""
-	return s.err
+	return nil
+}
+
+type staticMetadataProvider struct {
+	metadata api.DeviceMetadata
+	err      error
+}
+
+func (p staticMetadataProvider) Metadata(ctx context.Context) (api.DeviceMetadata, error) {
+	if p.err != nil {
+		return api.DeviceMetadata{}, p.err
+	}
+	return p.metadata, nil
+}
+
+type fixedClock struct {
+	at time.Time
+}
+
+func (c fixedClock) Now() time.Time {
+	return c.at
+}
+
+func keysOf(values map[string]any) []string {
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+func assertNoHumanCredentialFields(t *testing.T, fields []string) {
+	t.Helper()
+	for _, field := range fields {
+		normalized := strings.ToLower(strings.ReplaceAll(field, "_", ""))
+		switch {
+		case strings.Contains(normalized, "username"):
+			t.Fatalf("human credential field present: %q", field)
+		case strings.Contains(normalized, "password"):
+			t.Fatalf("human credential field present: %q", field)
+		case strings.Contains(normalized, "cognito"):
+			t.Fatalf("human credential field present: %q", field)
+		}
+	}
 }

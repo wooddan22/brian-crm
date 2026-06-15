@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -216,7 +218,63 @@ func (a *App) SaveAPIURL(ctx context.Context, rawURL string) (ViewModel, error) 
 // PairDevice exchanges a web-generated pairing code, stores the resulting
 // device token only through Keychain, and records sanitized status.
 func (a *App) PairDevice(ctx context.Context, code string) (ViewModel, error) {
-	return ViewModel{}, ErrNotImplemented
+	pairingCode := strings.TrimSpace(code)
+	secrets := SecretMaterial{PairingCode: pairingCode}
+	if pairingCode == "" {
+		err := errors.New("pairing code is required")
+		vm, statusErr := a.recordPairingFailure(ctx, err, secrets)
+		if statusErr != nil {
+			return recoverableView("sqlite write failed"), statusErr
+		}
+		return vm, err
+	}
+
+	cfg, err := a.loadConfig(ctx)
+	if err != nil {
+		return recoverableView("config read failed"), err
+	}
+	if strings.TrimSpace(cfg.APIURL) == "" {
+		err := errors.New("API URL is required before pairing")
+		vm, statusErr := a.recordPairingFailure(ctx, err, secrets)
+		if statusErr != nil {
+			return recoverableView("sqlite write failed"), statusErr
+		}
+		return vm, err
+	}
+
+	metadata, err := a.deviceMetadata(ctx)
+	if err != nil {
+		vm, statusErr := a.recordPairingFailure(ctx, err, secrets)
+		if statusErr != nil {
+			return recoverableView("sqlite write failed"), statusErr
+		}
+		return vm, pairingError(err, secrets)
+	}
+
+	client := a.pairingClient(cfg.APIURL)
+	token, err := client.ExchangePairingCode(pairingCode, metadata)
+	if err != nil {
+		sanitizedErr := pairingError(err, secrets)
+		vm, statusErr := a.recordPairingFailure(ctx, sanitizedErr, secrets)
+		if statusErr != nil {
+			return recoverableView("sqlite write failed"), statusErr
+		}
+		if isTokenStoreError(err) {
+			return recoverableView(sanitizedErr.Error()), sanitizedErr
+		}
+		return vm, sanitizedErr
+	}
+
+	secrets.DeviceToken = token
+	if err := a.recordPairingSuccess(ctx, secrets); err != nil {
+		return recoverableView("sqlite write failed"), err
+	}
+	vm, err := a.LoadStartupView(ctx)
+	if err != nil {
+		sanitized, _ := SanitizeText("keychain read failed", secrets)
+		return recoverableView(sanitized), errors.New(sanitized)
+	}
+	return vm, nil
 }
 
 // CheckConnection performs a reachability/authentication check and records
@@ -258,7 +316,13 @@ func (a *App) Diagnostics(ctx context.Context) (Diagnostics, error) {
 // InspectHumanCredentialSurfaces reports all native UI, storage, and outbound
 // request fields that could contain credentials.
 func (a *App) InspectHumanCredentialSurfaces(ctx context.Context) (CredentialSurfaceReport, error) {
-	return CredentialSurfaceReport{}, ErrNotImplemented
+	return CredentialSurfaceReport{
+		UIFields:              []string{"api_url", "pairing_code"},
+		LocalConfigFields:     []string{"api_url", "background_preference"},
+		SQLiteFields:          []string{"status_kind", "connection_state", "check_result", "message", "error", "occurred_at"},
+		KeychainWriteLabels:   []string{"device_token"},
+		OutboundRequestFields: []string{"code", "name", "hostname", "platform", "app_version"},
+	}, nil
 }
 
 // InspectLocalStorageBoundaries reports the storage placement of config,
@@ -405,6 +469,104 @@ func (a *App) hasDeviceToken() (bool, error) {
 		return false, err
 	}
 	return strings.TrimSpace(token) != "", nil
+}
+
+func (a *App) pairingClient(apiURL string) PairingClient {
+	if a.deps.PairingClient != nil {
+		return a.deps.PairingClient
+	}
+	return api.Client{
+		BaseURL:    strings.TrimRight(apiURL, "/"),
+		TokenStore: a.deps.TokenStore,
+	}
+}
+
+func (a *App) deviceMetadata(ctx context.Context) (api.DeviceMetadata, error) {
+	if a.deps.MetadataProvider != nil {
+		return a.deps.MetadataProvider.Metadata(ctx)
+	}
+	hostname, _ := os.Hostname()
+	hostname = strings.TrimSpace(hostname)
+	if hostname == "" {
+		hostname = "local-mac"
+	}
+	return api.DeviceMetadata{
+		Name:       hostname,
+		Hostname:   hostname,
+		Platform:   runtime.GOOS,
+		AppVersion: a.deps.AppVersion,
+	}, nil
+}
+
+func (a *App) recordPairingSuccess(ctx context.Context, secrets SecretMaterial) error {
+	message, err := SanitizeText("Device paired successfully", secrets)
+	if err != nil {
+		return err
+	}
+	return a.appendStatus(ctx, appstate.StatusRecord{
+		ID:              a.statusID("pairing-succeeded"),
+		Kind:            appstate.StatusKindPairingSucceeded,
+		ConnectionState: appstate.ConnectionStateNotPaired,
+		CheckResult:     appstate.CheckResultUnknown,
+		Message:         message,
+		OccurredAt:      a.now(),
+	})
+}
+
+func (a *App) recordPairingFailure(ctx context.Context, err error, secrets SecretMaterial) (ViewModel, error) {
+	sanitizedErr := pairingError(err, secrets)
+	if appendErr := a.appendStatus(ctx, appstate.StatusRecord{
+		ID:              a.statusID("pairing-failed"),
+		Kind:            appstate.StatusKindPairingFailed,
+		ConnectionState: appstate.ConnectionStateNotPaired,
+		CheckResult:     appstate.CheckResultError,
+		Message:         "Pairing failed",
+		Error:           sanitizedErr.Error(),
+		OccurredAt:      a.now(),
+	}); appendErr != nil {
+		return ViewModel{}, appendErr
+	}
+	vm, loadErr := a.LoadStartupView(ctx)
+	if loadErr != nil {
+		return recoverableView("keychain read failed"), nil
+	}
+	return vm, nil
+}
+
+func (a *App) appendStatus(ctx context.Context, record appstate.StatusRecord) error {
+	if a.deps.StateStore == nil {
+		return nil
+	}
+	return a.deps.StateStore.AppendStatus(ctx, record)
+}
+
+func (a *App) statusID(prefix string) string {
+	return fmt.Sprintf("%s-%d", prefix, a.now().UnixNano())
+}
+
+func pairingError(err error, secrets SecretMaterial) error {
+	if err == nil {
+		return nil
+	}
+	message := err.Error()
+	if isTokenStoreError(err) {
+		message = "pairing failed: unable to store device token"
+	}
+	sanitized, sanitizeErr := SanitizeText(message, secrets)
+	if sanitizeErr != nil {
+		return sanitizeErr
+	}
+	return errors.New(sanitized)
+}
+
+func isTokenStoreError(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "save device token") ||
+		strings.Contains(message, "device token store") ||
+		strings.Contains(message, "token store")
 }
 
 func (a *App) viewModelFrom(cfg appsettings.Config, snapshot appstate.Snapshot, hasToken bool) (ViewModel, error) {
