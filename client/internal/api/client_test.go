@@ -1,11 +1,14 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"salesdeal/client/internal/auth"
 	"salesdeal/client/internal/localmail"
@@ -80,6 +83,114 @@ func TestExchangePairingCodeSendsCodeAndMetadataAndStoresToken(t *testing.T) {
 	}
 	if store.token != "raw-device-token" {
 		t.Fatalf("stored token %q, want raw-device-token", store.token)
+	}
+}
+
+func TestCheckDeviceConnectionParsesCurrentDeviceStatus(t *testing.T) {
+	store := &fakeTokenStore{token: "stored-device-token"}
+	lastUsedAt := time.Date(2026, 6, 15, 12, 30, 0, 0, time.UTC)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/sync-devices/current" {
+			t.Fatalf("got %s %s, want GET /api/sync-devices/current", r.Method, r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer stored-device-token" {
+			t.Fatalf("Authorization = %q, want bearer device token", got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"device": map[string]any{
+			"id":           "device-1",
+			"user_id":      "user-1",
+			"last_used_at": lastUsedAt.Format(time.RFC3339Nano),
+		}})
+	}))
+	defer server.Close()
+
+	client := Client{BaseURL: server.URL, HTTPClient: server.Client(), TokenStore: store}
+	status, err := client.CheckDeviceConnection(context.Background())
+	if err != nil {
+		t.Fatalf("CheckDeviceConnection() error = %v", err)
+	}
+	if status.DeviceID != "device-1" || status.UserID != "user-1" || status.State != DeviceConnectionStateConnected {
+		t.Fatalf("status = %#v, want connected device/user", status)
+	}
+	if status.LastUsedAt == nil || !status.LastUsedAt.Equal(lastUsedAt) {
+		t.Fatalf("LastUsedAt = %v, want %v", status.LastUsedAt, lastUsedAt)
+	}
+	if status.CheckedAt.IsZero() {
+		t.Fatal("CheckedAt is zero")
+	}
+}
+
+func TestCheckDeviceConnectionMapsUnauthorizedStatus(t *testing.T) {
+	store := &fakeTokenStore{token: "stored-device-token"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "revoked", http.StatusUnauthorized)
+	}))
+	defer server.Close()
+
+	client := Client{BaseURL: server.URL, HTTPClient: server.Client(), TokenStore: store}
+	status, err := client.CheckDeviceConnection(context.Background())
+	if !errors.Is(err, ErrDeviceUnauthorized) {
+		t.Fatalf("CheckDeviceConnection() error = %v, want %v", err, ErrDeviceUnauthorized)
+	}
+	if status.State != DeviceConnectionStateUnauthorized {
+		t.Fatalf("State = %q, want %q", status.State, DeviceConnectionStateUnauthorized)
+	}
+	if status.CheckedAt.IsZero() {
+		t.Fatal("CheckedAt is zero")
+	}
+}
+
+func TestCheckDeviceConnectionMapsUnreachableCloud(t *testing.T) {
+	client := Client{
+		BaseURL:    "http://127.0.0.1:1",
+		HTTPClient: &http.Client{Timeout: time.Millisecond},
+		TokenStore: &fakeTokenStore{token: "stored-device-token"},
+	}
+
+	status, err := client.CheckDeviceConnection(context.Background())
+	if !errors.Is(err, ErrCloudUnreachable) {
+		t.Fatalf("CheckDeviceConnection() error = %v, want %v", err, ErrCloudUnreachable)
+	}
+	if status.State != DeviceConnectionStateUnreachable {
+		t.Fatalf("State = %q, want %q", status.State, DeviceConnectionStateUnreachable)
+	}
+}
+
+func TestCurrentDeviceAPIsDoNotUploadMessages(t *testing.T) {
+	store := &fakeTokenStore{token: "stored-device-token"}
+	checkCalls := 0
+	revokeCalls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/communications:batch" {
+			t.Fatalf("current device API must not upload messages")
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer stored-device-token" {
+			t.Fatalf("Authorization = %q, want bearer device token", got)
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/sync-devices/current":
+			checkCalls++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"device":{"id":"device-1","user_id":"user-1"}}`))
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/sync-devices/current":
+			revokeCalls++
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	client := Client{BaseURL: server.URL, HTTPClient: server.Client(), TokenStore: store}
+	if _, err := client.CheckDeviceConnection(context.Background()); err != nil {
+		t.Fatalf("CheckDeviceConnection() error = %v", err)
+	}
+	if err := client.RevokeCurrentDevice(context.Background()); err != nil {
+		t.Fatalf("RevokeCurrentDevice() error = %v", err)
+	}
+	if checkCalls != 1 || revokeCalls != 1 {
+		t.Fatalf("checkCalls=%d revokeCalls=%d, want 1 each", checkCalls, revokeCalls)
 	}
 }
 

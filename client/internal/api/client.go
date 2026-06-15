@@ -26,6 +26,11 @@ type Client struct {
 
 var ErrNotImplemented = errors.New("client api not implemented")
 
+var (
+	ErrDeviceUnauthorized = errors.New("device unauthorized or revoked")
+	ErrCloudUnreachable   = errors.New("cloud unreachable")
+)
+
 type UploadStatus string
 
 const (
@@ -131,13 +136,85 @@ func (c Client) ExchangePairingCode(code string, metadata DeviceMetadata) (strin
 // CheckDeviceConnection verifies the saved API URL and device token against
 // the cloud without uploading local messages.
 func (c Client) CheckDeviceConnection(ctx context.Context) (DeviceConnectionStatus, error) {
-	return DeviceConnectionStatus{}, ErrNotImplemented
+	checkedAt := time.Now().UTC()
+	token, err := c.deviceToken()
+	if err != nil {
+		return DeviceConnectionStatus{State: DeviceConnectionStateUnauthorized, CheckedAt: checkedAt}, fmt.Errorf("device token: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(c.BaseURL, "/")+"/api/sync-devices/current", nil)
+	if err != nil {
+		return DeviceConnectionStatus{State: DeviceConnectionStateUnreachable, CheckedAt: checkedAt}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return DeviceConnectionStatus{State: DeviceConnectionStateUnreachable, CheckedAt: checkedAt}, fmt.Errorf("%w: %v", ErrCloudUnreachable, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusUnauthorized {
+		return DeviceConnectionStatus{State: DeviceConnectionStateUnauthorized, CheckedAt: checkedAt}, ErrDeviceUnauthorized
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return DeviceConnectionStatus{State: DeviceConnectionStateUnreachable, CheckedAt: checkedAt}, fmt.Errorf("%w: %v", ErrCloudUnreachable, unexpectedStatusError("check device connection", resp))
+	}
+
+	var result struct {
+		Device struct {
+			ID         string     `json:"id"`
+			UserID     string     `json:"user_id"`
+			LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+			RevokedAt  *time.Time `json:"revoked_at,omitempty"`
+		} `json:"device"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return DeviceConnectionStatus{State: DeviceConnectionStateUnreachable, CheckedAt: checkedAt}, fmt.Errorf("check device connection: decode response: %w", err)
+	}
+
+	status := DeviceConnectionStatus{
+		DeviceID:   result.Device.ID,
+		UserID:     result.Device.UserID,
+		State:      DeviceConnectionStateConnected,
+		LastUsedAt: result.Device.LastUsedAt,
+		RevokedAt:  result.Device.RevokedAt,
+		CheckedAt:  checkedAt,
+	}
+	if status.RevokedAt != nil {
+		status.State = DeviceConnectionStateUnauthorized
+		return status, ErrDeviceUnauthorized
+	}
+	return status, nil
 }
 
 // RevokeCurrentDevice asks the cloud to revoke the currently authenticated
 // sync device.
 func (c Client) RevokeCurrentDevice(ctx context.Context) error {
-	return ErrNotImplemented
+	token, err := c.deviceToken()
+	if err != nil {
+		return fmt.Errorf("device token: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, strings.TrimRight(c.BaseURL, "/")+"/api/sync-devices/current", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrCloudUnreachable, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusUnauthorized {
+		return ErrDeviceUnauthorized
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return unexpectedStatusError("revoke current device", resp)
+	}
+	return nil
 }
 
 func (c Client) UploadMessages(messages []localmail.Message) ([]UploadResult, error) {

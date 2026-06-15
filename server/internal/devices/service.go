@@ -157,7 +157,13 @@ func (s *Service) AuthenticateDeviceToken(ctx context.Context, rawToken string) 
 // CheckCurrentDevice verifies the authenticated sync device for lightweight
 // native-app connection checks without ingesting communications.
 func (s *Service) CheckCurrentDevice(ctx context.Context, device domain.SyncDevice) (domain.SyncDevice, error) {
-	return domain.SyncDevice{}, ErrNotImplemented
+	if strings.TrimSpace(string(device.ID)) == "" || strings.TrimSpace(string(device.UserID)) == "" {
+		return domain.SyncDevice{}, ErrInvalidToken
+	}
+	if device.Revoked() {
+		return domain.SyncDevice{}, ErrRevokedToken
+	}
+	return device, nil
 }
 
 func (s *Service) ListOwnDevices(ctx context.Context, actor domain.User) ([]domain.SyncDevice, error) {
@@ -206,7 +212,16 @@ func (s *Service) RevokeDevice(ctx context.Context, actor domain.User, deviceID 
 // RevokeCurrentDevice revokes the authenticated sync device without requiring
 // a human user session.
 func (s *Service) RevokeCurrentDevice(ctx context.Context, device domain.SyncDevice) error {
-	return ErrNotImplemented
+	if strings.TrimSpace(string(device.ID)) == "" {
+		return ErrInvalidToken
+	}
+	if device.Revoked() {
+		return ErrRevokedToken
+	}
+	if s.repository == nil {
+		return ErrNotImplemented
+	}
+	return s.repository.RevokeDevice(ctx, device.ID, s.clock.Now())
 }
 
 func requireActiveLinkedUser(actor domain.User) error {

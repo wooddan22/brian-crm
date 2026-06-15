@@ -61,15 +61,76 @@ func TestDeviceRoutesSyncIngestRequiresDeviceTokenAndDerivesOwner(t *testing.T) 
 	}
 }
 
+func TestDeviceRoutesCurrentDeviceRequiresDeviceToken(t *testing.T) {
+	deviceService := &fakeHTTPDeviceService{authenticatedDevice: domain.SyncDevice{ID: "device-1", UserID: "user-1"}}
+	router := NewRouter(Dependencies{DeviceAuth: NewDeviceBearerAuthenticator(deviceService), DeviceService: deviceService})
+
+	response := perform(router, http.MethodGet, "/api/sync-devices/current", "")
+
+	assertStatus(t, response, http.StatusUnauthorized)
+	if deviceService.checkCalls != 0 {
+		t.Fatalf("CheckCurrentDevice calls = %d, want 0", deviceService.checkCalls)
+	}
+}
+
+func TestDeviceRoutesCurrentDeviceReturnsAuthenticatedDevice(t *testing.T) {
+	deviceService := &fakeHTTPDeviceService{
+		authenticatedDevice: domain.SyncDevice{ID: "device-1", UserID: "user-1"},
+		currentDevice:       domain.SyncDevice{ID: "device-1", UserID: "user-1", Name: "MacBook"},
+	}
+	router := NewRouter(Dependencies{DeviceAuth: NewDeviceBearerAuthenticator(deviceService), DeviceService: deviceService})
+
+	response := performWithHeader(router, http.MethodGet, "/api/sync-devices/current", "", "Authorization", "Bearer device-token")
+
+	assertStatus(t, response, http.StatusOK)
+	assertJSONPath(t, response, "device.id", "device-1")
+	assertJSONPath(t, response, "device.user_id", "user-1")
+	if deviceService.rawToken != "device-token" {
+		t.Fatalf("AuthenticateDeviceToken raw token = %q, want device-token", deviceService.rawToken)
+	}
+	if deviceService.checkedDevice.ID != "device-1" {
+		t.Fatalf("CheckCurrentDevice device = %#v, want authenticated device", deviceService.checkedDevice)
+	}
+}
+
+func TestDeviceRoutesCurrentDeviceRejectsRevokedToken(t *testing.T) {
+	deviceService := &fakeHTTPDeviceService{authErr: devices.ErrRevokedToken}
+	router := NewRouter(Dependencies{DeviceAuth: NewDeviceBearerAuthenticator(deviceService), DeviceService: deviceService})
+
+	response := performWithHeader(router, http.MethodGet, "/api/sync-devices/current", "", "Authorization", "Bearer revoked-token")
+
+	assertStatus(t, response, http.StatusUnauthorized)
+	if deviceService.checkCalls != 0 {
+		t.Fatalf("CheckCurrentDevice calls = %d, want 0", deviceService.checkCalls)
+	}
+}
+
+func TestDeviceRoutesRevokeCurrentDeviceRevokesAuthenticatedDevice(t *testing.T) {
+	deviceService := &fakeHTTPDeviceService{authenticatedDevice: domain.SyncDevice{ID: "device-1", UserID: "user-1"}}
+	router := NewRouter(Dependencies{DeviceAuth: NewDeviceBearerAuthenticator(deviceService), DeviceService: deviceService})
+
+	response := performWithHeader(router, http.MethodDelete, "/api/sync-devices/current", "", "Authorization", "Bearer device-token")
+
+	assertStatus(t, response, http.StatusNoContent)
+	if deviceService.revokedCurrentDevice.ID != "device-1" {
+		t.Fatalf("RevokeCurrentDevice device = %#v, want authenticated device", deviceService.revokedCurrentDevice)
+	}
+}
+
 type fakeHTTPDeviceService struct {
-	pairingCode         domain.DevicePairingCode
-	exchangeResult      devices.ExchangeResult
-	authenticatedDevice domain.SyncDevice
-	ownDevices          []domain.SyncDevice
-	allDevices          []domain.SyncDevice
-	err                 error
-	revokeErr           error
-	rawToken            string
+	pairingCode          domain.DevicePairingCode
+	exchangeResult       devices.ExchangeResult
+	authenticatedDevice  domain.SyncDevice
+	currentDevice        domain.SyncDevice
+	ownDevices           []domain.SyncDevice
+	allDevices           []domain.SyncDevice
+	err                  error
+	authErr              error
+	revokeErr            error
+	rawToken             string
+	checkedDevice        domain.SyncDevice
+	revokedCurrentDevice domain.SyncDevice
+	checkCalls           int
 }
 
 func (f *fakeHTTPDeviceService) CreatePairingCode(_ context.Context, _ domain.User, _ devices.CreatePairingCodeInput) (domain.DevicePairingCode, error) {
@@ -88,14 +149,25 @@ func (f *fakeHTTPDeviceService) AuthenticateDeviceToken(_ context.Context, rawTo
 	if rawToken == "" {
 		return domain.SyncDevice{}, devices.ErrInvalidToken
 	}
+	if f.authErr != nil {
+		return domain.SyncDevice{}, f.authErr
+	}
 	if f.err != nil && !errors.Is(f.err, devices.ErrForbidden) {
 		return domain.SyncDevice{}, f.err
 	}
 	return f.authenticatedDevice, nil
 }
 
-func (f *fakeHTTPDeviceService) CheckCurrentDevice(context.Context, domain.SyncDevice) (domain.SyncDevice, error) {
-	return domain.SyncDevice{}, devices.ErrNotImplemented
+func (f *fakeHTTPDeviceService) CheckCurrentDevice(_ context.Context, device domain.SyncDevice) (domain.SyncDevice, error) {
+	f.checkCalls++
+	f.checkedDevice = device
+	if f.err != nil {
+		return domain.SyncDevice{}, f.err
+	}
+	if f.currentDevice.ID != "" {
+		return f.currentDevice, nil
+	}
+	return device, nil
 }
 
 func (f *fakeHTTPDeviceService) ListOwnDevices(context.Context, domain.User) ([]domain.SyncDevice, error) {
@@ -110,6 +182,7 @@ func (f *fakeHTTPDeviceService) RevokeDevice(context.Context, domain.User, domai
 	return f.revokeErr
 }
 
-func (f *fakeHTTPDeviceService) RevokeCurrentDevice(context.Context, domain.SyncDevice) error {
-	return devices.ErrNotImplemented
+func (f *fakeHTTPDeviceService) RevokeCurrentDevice(_ context.Context, device domain.SyncDevice) error {
+	f.revokedCurrentDevice = device
+	return f.revokeErr
 }

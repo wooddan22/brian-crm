@@ -116,6 +116,61 @@ func TestServiceRevokedDeviceTokensCannotAuthenticate(t *testing.T) {
 	}
 }
 
+func TestServiceCheckCurrentDeviceReturnsAuthenticatedDevice(t *testing.T) {
+	now := fixedDeviceTime()
+	device := domain.SyncDevice{
+		ID:         "device-1",
+		UserID:     "user-1",
+		TokenHash:  "hash:raw-token",
+		LastUsedAt: &now,
+		UpdatedAt:  now,
+	}
+	service := NewService(newFakeDeviceRepository(), sequenceGenerator{}, prefixHasher{}, staticClock{now: now}, 0)
+
+	got, err := service.CheckCurrentDevice(context.Background(), device)
+	if err != nil {
+		t.Fatalf("CheckCurrentDevice() error = %v", err)
+	}
+	if got.ID != device.ID || got.UserID != device.UserID || got.LastUsedAt == nil || !got.LastUsedAt.Equal(now) {
+		t.Fatalf("CheckCurrentDevice() = %#v, want authenticated device returned", got)
+	}
+}
+
+func TestServiceCheckCurrentDeviceRejectsRevokedAuthenticatedDevice(t *testing.T) {
+	now := fixedDeviceTime()
+	revokedAt := now.Add(-time.Minute)
+	service := NewService(newFakeDeviceRepository(), sequenceGenerator{}, prefixHasher{}, staticClock{now: now}, 0)
+
+	_, err := service.CheckCurrentDevice(context.Background(), domain.SyncDevice{ID: "device-1", UserID: "user-1", RevokedAt: &revokedAt})
+	if !errors.Is(err, ErrRevokedToken) {
+		t.Fatalf("CheckCurrentDevice() error = %v, want %v", err, ErrRevokedToken)
+	}
+}
+
+func TestServiceRevokeCurrentDeviceRevokesAuthenticatedDevice(t *testing.T) {
+	now := fixedDeviceTime()
+	repo := newFakeDeviceRepository()
+	repo.devices["device-1"] = domain.SyncDevice{ID: "device-1", UserID: "user-1", TokenHash: "hash:raw-token", CreatedAt: now.Add(-time.Hour)}
+	service := NewService(repo, sequenceGenerator{}, prefixHasher{}, staticClock{now: now}, 0)
+
+	if err := service.RevokeCurrentDevice(context.Background(), domain.SyncDevice{ID: "device-1", UserID: "user-1"}); err != nil {
+		t.Fatalf("RevokeCurrentDevice() error = %v", err)
+	}
+	revokedAt := repo.devices["device-1"].RevokedAt
+	if revokedAt == nil || !revokedAt.Equal(now) {
+		t.Fatalf("RevokedAt = %v, want %v", revokedAt, now)
+	}
+}
+
+func TestServiceRevokeCurrentDeviceRejectsMissingDeviceIdentity(t *testing.T) {
+	service := NewService(newFakeDeviceRepository(), sequenceGenerator{}, prefixHasher{}, staticClock{now: fixedDeviceTime()}, 0)
+
+	err := service.RevokeCurrentDevice(context.Background(), domain.SyncDevice{})
+	if !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("RevokeCurrentDevice() error = %v, want %v", err, ErrInvalidToken)
+	}
+}
+
 func TestServiceOwnAndAdminAuthorization(t *testing.T) {
 	now := fixedDeviceTime()
 	repo := newFakeDeviceRepository()
