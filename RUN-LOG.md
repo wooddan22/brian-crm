@@ -46,6 +46,16 @@
     - `npm run build` passed
     - `LOCAL_SYNC_APP_SHELL_SETTINGS_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC1|TestAC2|TestAC3|TestAC4|TestAC5|TestAC13|TestAC14|TestAC16'` passed
   notes: Added device-token-authenticated current-device check and self-revoke client methods, server service behavior, and current-device route coverage without app-facade orchestration.
+- phase: Phase 4 - Connection State, Diagnostics, And Check Connection
+  status: complete
+  acs_closed: AC-5, AC-6, AC-7, AC-8, AC-13, AC-15
+  partial: AC-14, AC-16
+  tests:
+    - `go test ./client/...` passed
+    - `go test ./server/...` passed
+    - `npm run build` passed
+    - `LOCAL_SYNC_APP_SHELL_SETTINGS_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC1|TestAC2|TestAC3|TestAC4|TestAC5|TestAC6|TestAC7|TestAC8|TestAC13|TestAC14|TestAC15|TestAC16'` passed
+  notes: Added app-facade connection-state derivation, diagnostics, Check Connection cloud status history, no-scan/no-upload sentinels, restart behavior, and responsiveness coverage.
 
 ## Soft flags
 none
