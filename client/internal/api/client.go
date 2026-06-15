@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -22,6 +23,8 @@ type Client struct {
 	TokenStore          auth.TokenStore
 	DeviceTokenProvider func() (string, error)
 }
+
+var ErrNotImplemented = errors.New("client api not implemented")
 
 type UploadStatus string
 
@@ -57,6 +60,23 @@ type DeviceMetadata struct {
 	Hostname   string `json:"hostname"`
 	Platform   string `json:"platform"`
 	AppVersion string `json:"app_version"`
+}
+
+type DeviceConnectionState string
+
+const (
+	DeviceConnectionStateConnected    DeviceConnectionState = "connected"
+	DeviceConnectionStateUnauthorized DeviceConnectionState = "unauthorized"
+	DeviceConnectionStateUnreachable  DeviceConnectionState = "unreachable"
+)
+
+type DeviceConnectionStatus struct {
+	DeviceID   string                `json:"device_id"`
+	UserID     string                `json:"user_id"`
+	State      DeviceConnectionState `json:"state"`
+	LastUsedAt *time.Time            `json:"last_used_at,omitempty"`
+	RevokedAt  *time.Time            `json:"revoked_at,omitempty"`
+	CheckedAt  time.Time             `json:"checked_at"`
 }
 
 func (c Client) ExchangePairingCode(code string, metadata DeviceMetadata) (string, error) {
@@ -106,6 +126,18 @@ func (c Client) ExchangePairingCode(code string, metadata DeviceMetadata) (strin
 		return "", fmt.Errorf("exchange pairing code: save device token: %w", err)
 	}
 	return result.Token, nil
+}
+
+// CheckDeviceConnection verifies the saved API URL and device token against
+// the cloud without uploading local messages.
+func (c Client) CheckDeviceConnection(ctx context.Context) (DeviceConnectionStatus, error) {
+	return DeviceConnectionStatus{}, ErrNotImplemented
+}
+
+// RevokeCurrentDevice asks the cloud to revoke the currently authenticated
+// sync device.
+func (c Client) RevokeCurrentDevice(ctx context.Context) error {
+	return ErrNotImplemented
 }
 
 func (c Client) UploadMessages(messages []localmail.Message) ([]UploadResult, error) {

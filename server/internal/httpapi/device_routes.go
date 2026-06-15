@@ -14,15 +14,19 @@ type DeviceService interface {
 	CreatePairingCode(ctx context.Context, actor domain.User, input devices.CreatePairingCodeInput) (domain.DevicePairingCode, error)
 	ExchangePairingCode(ctx context.Context, code string, metadata devices.DeviceMetadata) (devices.ExchangeResult, error)
 	AuthenticateDeviceToken(ctx context.Context, rawToken string) (domain.SyncDevice, error)
+	CheckCurrentDevice(ctx context.Context, device domain.SyncDevice) (domain.SyncDevice, error)
 	ListOwnDevices(ctx context.Context, actor domain.User) ([]domain.SyncDevice, error)
 	ListAllDevices(ctx context.Context, actor domain.User) ([]domain.SyncDevice, error)
 	RevokeDevice(ctx context.Context, actor domain.User, deviceID domain.ID) error
+	RevokeCurrentDevice(ctx context.Context, device domain.SyncDevice) error
 }
 
 func registerDeviceRoutes(mux *http.ServeMux, deps Dependencies) {
 	handlers := deviceHandlers{deps: deps}
 	mux.HandleFunc("GET /api/sync-devices", handlers.listOwnDevices)
 	mux.HandleFunc("POST /api/sync-devices/pairing-codes", handlers.createPairingCode)
+	mux.HandleFunc("GET /api/sync-devices/current", handlers.currentDevice)
+	mux.HandleFunc("DELETE /api/sync-devices/current", handlers.revokeCurrentDevice)
 	mux.HandleFunc("DELETE /api/sync-devices/{id}", handlers.revokeOwnDevice)
 	mux.HandleFunc("GET /api/admin/sync-devices", handlers.listAllDevices)
 	mux.HandleFunc("DELETE /api/admin/sync-devices/{id}", handlers.revokeAdminDevice)
@@ -92,6 +96,39 @@ func (h deviceHandlers) listAllDevices(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"devices": deviceDTOs(result)})
 }
 
+func (h deviceHandlers) currentDevice(w http.ResponseWriter, r *http.Request) {
+	device, ok := h.authenticatedDevice(w, r)
+	if !ok {
+		return
+	}
+	service, ok := h.service(w)
+	if !ok {
+		return
+	}
+	result, err := service.CheckCurrentDevice(r.Context(), device)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"device": newDeviceDTO(result)})
+}
+
+func (h deviceHandlers) revokeCurrentDevice(w http.ResponseWriter, r *http.Request) {
+	device, ok := h.authenticatedDevice(w, r)
+	if !ok {
+		return
+	}
+	service, ok := h.service(w)
+	if !ok {
+		return
+	}
+	if err := service.RevokeCurrentDevice(r.Context(), device); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (h deviceHandlers) revokeAdminDevice(w http.ResponseWriter, r *http.Request) {
 	h.revokeDevice(w, r, domain.ID(r.PathValue("id")))
 }
@@ -143,6 +180,19 @@ func (h deviceHandlers) service(w http.ResponseWriter) (DeviceService, bool) {
 		return nil, false
 	}
 	return h.deps.DeviceService, true
+}
+
+func (h deviceHandlers) authenticatedDevice(w http.ResponseWriter, r *http.Request) (domain.SyncDevice, bool) {
+	if h.deps.DeviceAuth == nil {
+		writeError(w, http.StatusUnauthorized)
+		return domain.SyncDevice{}, false
+	}
+	device, err := h.deps.DeviceAuth.Device(r)
+	if err != nil {
+		writeDeviceAuthError(w, err)
+		return domain.SyncDevice{}, false
+	}
+	return device, true
 }
 
 type createPairingCodeRequest struct{}

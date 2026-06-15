@@ -94,6 +94,10 @@ func (f *fakeHTTPDeviceService) AuthenticateDeviceToken(_ context.Context, rawTo
 	return f.authenticatedDevice, nil
 }
 
+func (f *fakeHTTPDeviceService) CheckCurrentDevice(context.Context, domain.SyncDevice) (domain.SyncDevice, error) {
+	return domain.SyncDevice{}, devices.ErrNotImplemented
+}
+
 func (f *fakeHTTPDeviceService) ListOwnDevices(context.Context, domain.User) ([]domain.SyncDevice, error) {
 	return f.ownDevices, f.err
 }
@@ -104,4 +108,8 @@ func (f *fakeHTTPDeviceService) ListAllDevices(context.Context, domain.User) ([]
 
 func (f *fakeHTTPDeviceService) RevokeDevice(context.Context, domain.User, domain.ID) error {
 	return f.revokeErr
+}
+
+func (f *fakeHTTPDeviceService) RevokeCurrentDevice(context.Context, domain.SyncDevice) error {
+	return devices.ErrNotImplemented
 }

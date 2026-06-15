@@ -1,171 +1,202 @@
 package acceptance
 
-import "testing"
+import (
+	"context"
+	"errors"
+	"os"
+	"testing"
+	"time"
+
+	"salesdeal/client/internal/appshell"
+	"salesdeal/client/internal/appstate"
+	"salesdeal/client/internal/appui"
+)
 
 const pendingLocalSyncAppShellSettings = "pending: Local Sync App Shell + Settings not yet implemented"
 
 func TestAC1SaveAPIURLPersistsNonSecretConfigAndFeedsFutureActions(t *testing.T) {
-	t.Skip(pendingLocalSyncAppShellSettings)
+	requireLocalSyncScaffoldAcceptance(t)
 
-	// Given the user opens settings
-	// When they enter a valid cloud API URL and save
-	// Then the app persists it in non-secret config and uses it for pairing and checks.
+	_, err := newScaffoldApp().SaveAPIURL(context.Background(), "https://crm.example.test")
+	expectGoodRed(t, err)
 }
 
 func TestAC2PairWithCodeExchangesCodeStoresTokenInKeychainAndRecordsSuccess(t *testing.T) {
-	t.Skip(pendingLocalSyncAppShellSettings)
+	requireLocalSyncScaffoldAcceptance(t)
 
-	// Given an API URL and a valid web-generated pairing code
-	// When the user submits the code
-	// Then the cloud exchange is called, the returned token is saved only via Keychain,
-	// and local status history records successful pairing.
+	_, err := newScaffoldApp().PairDevice(context.Background(), "PAIR-123")
+	expectGoodRed(t, err)
 }
 
 func TestAC3PairingFailureDoesNotStoreTokenAndShowsSanitizedError(t *testing.T) {
-	t.Skip(pendingLocalSyncAppShellSettings)
+	requireLocalSyncScaffoldAcceptance(t)
 
 	for _, codeState := range []string{"expired", "invalid", "already-used"} {
 		t.Run(codeState, func(t *testing.T) {
-			// Then no token is stored and the visible/local error is clear but non-secret.
+			_, err := newScaffoldApp().PairDevice(context.Background(), "submitted-"+codeState)
+			expectGoodRed(t, err)
 		})
 	}
 }
 
 func TestAC4NativeAppNeverRequestsStoresOrSubmitsHumanCredentials(t *testing.T) {
-	t.Skip(pendingLocalSyncAppShellSettings)
+	requireLocalSyncScaffoldAcceptance(t)
 
 	for _, action := range []string{"pair", "check connection"} {
 		t.Run(action, func(t *testing.T) {
-			// Then username, password, Cognito username, and Cognito password fields are absent
-			// from UI state, local storage, and outbound native app requests.
+			_, err := newScaffoldApp().InspectHumanCredentialSurfaces(context.Background())
+			expectGoodRed(t, err)
 		})
 	}
 }
 
 func TestAC5LocalStorageBoundariesSeparateSecretsConfigAndSQLiteState(t *testing.T) {
-	t.Skip(pendingLocalSyncAppShellSettings)
+	requireLocalSyncScaffoldAcceptance(t)
 
-	// Given API URL, preferences, status history, sync bookkeeping, and a token
-	// Then the raw token is only accessed through the Keychain token-store boundary,
-	// non-secret settings are in local config, and status/bookkeeping are in SQLite.
+	_, err := newScaffoldApp().InspectLocalStorageBoundaries(context.Background())
+	expectGoodRed(t, err)
 }
 
 func TestAC6ConnectionStatesAreDerivedFromConfigurationTokenCloudAndPreference(t *testing.T) {
-	t.Skip(pendingLocalSyncAppShellSettings)
+	requireLocalSyncScaffoldAcceptance(t)
 
 	tests := []struct {
-		name string
-		want string
+		name  string
+		input appshell.ConnectionInputs
+		want  appstate.ConnectionState
 	}{
-		{name: "missing API URL", want: "Not configured"},
-		{name: "missing token", want: "Not paired"},
-		{name: "check in progress", want: "Checking"},
-		{name: "successful cloud check", want: "Connected"},
-		{name: "revoked token", want: "Unauthorized / revoked"},
-		{name: "unreachable cloud", want: "Cloud unreachable"},
-		{name: "paused background preference", want: "Sync paused"},
+		{name: "missing API URL", input: appshell.ConnectionInputs{}, want: appstate.ConnectionStateNotConfigured},
+		{name: "missing token", input: appshell.ConnectionInputs{HasAPIURL: true}, want: appstate.ConnectionStateNotPaired},
+		{name: "check in progress", input: appshell.ConnectionInputs{HasAPIURL: true, HasDeviceToken: true, Checking: true}, want: appstate.ConnectionStateChecking},
+		{name: "successful cloud check", input: appshell.ConnectionInputs{HasAPIURL: true, HasDeviceToken: true, LastCheckResult: appstate.CheckResultSuccess}, want: appstate.ConnectionStateConnected},
+		{name: "revoked token", input: appshell.ConnectionInputs{HasAPIURL: true, HasDeviceToken: true, LastCheckResult: appstate.CheckResultUnauthorized}, want: appstate.ConnectionStateUnauthorized},
+		{name: "unreachable cloud", input: appshell.ConnectionInputs{HasAPIURL: true, HasDeviceToken: true, LastCheckResult: appstate.CheckResultUnreachable}, want: appstate.ConnectionStateCloudUnreachable},
+		{name: "paused background preference", input: appshell.ConnectionInputs{HasAPIURL: true, HasDeviceToken: true, LastCheckResult: appstate.CheckResultSuccess, BackgroundPreference: appstate.BackgroundPreferencePaused}, want: appstate.ConnectionStateSyncPaused},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Then the rendered state equals tt.want.
+			got, err := appshell.DeriveConnectionState(tt.input)
+			if err != nil {
+				expectGoodRed(t, err)
+			}
+			if got != tt.want {
+				t.Fatalf("connection state = %q, want %q", got, tt.want)
+			}
 		})
 	}
 }
 
 func TestAC7SupportDiagnosticsIncludeUsefulStateAndExcludeToken(t *testing.T) {
-	t.Skip(pendingLocalSyncAppShellSettings)
+	requireLocalSyncScaffoldAcceptance(t)
 
-	// Given at least one connection check has run
-	// Then diagnostics show API URL, device name, app version, connection state,
-	// last successful check, last result, sanitized error, and background preference
-	// without exposing the raw device token.
+	_, err := newScaffoldApp().Diagnostics(context.Background())
+	expectGoodRed(t, err)
 }
 
 func TestAC8CheckConnectionUpdatesCloudStatusHistoryWithoutScanningOrUploading(t *testing.T) {
-	t.Skip(pendingLocalSyncAppShellSettings)
+	requireLocalSyncScaffoldAcceptance(t)
 
-	// Given the app is configured and paired
-	// When Check Connection is clicked
-	// Then a reachability/auth check runs, SQLite status history is updated,
-	// and Mail/iMessage scanners plus upload APIs are not called.
+	_, err := newScaffoldApp().CheckConnection(context.Background())
+	expectGoodRed(t, err)
 }
 
 func TestAC9StartSavesBackgroundPreferenceWithoutStartingSchedulerOrExtraction(t *testing.T) {
-	t.Skip(pendingLocalSyncAppShellSettings)
+	requireLocalSyncScaffoldAcceptance(t)
 
-	// Given background sync is paused
-	// When Start is clicked
-	// Then the ready/enabled preference and visible label update without starting a scheduler
-	// or extracting local messages.
+	_, err := newScaffoldApp().StartBackgroundSync(context.Background())
+	expectGoodRed(t, err)
 }
 
 func TestAC10StopSavesPausedPreferenceWithoutClearingURLOrToken(t *testing.T) {
-	t.Skip(pendingLocalSyncAppShellSettings)
+	requireLocalSyncScaffoldAcceptance(t)
 
-	// Given background sync is ready/enabled
-	// When Stop is clicked
-	// Then the paused preference and visible label update while API URL and Keychain token remain.
+	_, err := newScaffoldApp().StopBackgroundSync(context.Background())
+	expectGoodRed(t, err)
 }
 
 func TestAC11DisconnectOnlineRevokesCloudDeviceDeletesTokenAndShowsNotPaired(t *testing.T) {
-	t.Skip(pendingLocalSyncAppShellSettings)
+	requireLocalSyncScaffoldAcceptance(t)
 
-	// Given the app is paired and the cloud API is reachable
-	// When the user disconnects
-	// Then device revocation is requested, the local Keychain token is deleted,
-	// disconnect status is recorded, and the app shows Not paired.
+	_, err := newScaffoldApp().Disconnect(context.Background())
+	expectGoodRed(t, err)
 }
 
 func TestAC12DisconnectOfflineStillDeletesTokenAndRecordsRevocationFailure(t *testing.T) {
-	t.Skip(pendingLocalSyncAppShellSettings)
+	requireLocalSyncScaffoldAcceptance(t)
 
-	// Given the app is paired and the cloud API is unreachable
-	// When the user disconnects
-	// Then revocation failure is recorded, the local Keychain token is still deleted,
-	// and the app shows Not paired.
+	_, err := newScaffoldApp().Disconnect(context.Background())
+	expectGoodRed(t, err)
 }
 
 func TestAC13AppRestartReloadsLocalStateAndChecksKeychainTokenPresence(t *testing.T) {
-	t.Skip(pendingLocalSyncAppShellSettings)
+	requireLocalSyncScaffoldAcceptance(t)
 
-	// Given config, SQLite status, background preference, and a Keychain token exist
-	// When the app restarts
-	// Then it reloads local state, checks token presence through Keychain,
-	// and renders the derived connection state.
+	_, err := newScaffoldApp().LoadStartupView(context.Background())
+	expectGoodRed(t, err)
 }
 
 func TestAC14SecretHandlingRedactsTokenAndPairingCodeEverywhere(t *testing.T) {
-	t.Skip(pendingLocalSyncAppShellSettings)
+	requireLocalSyncScaffoldAcceptance(t)
 
 	for _, surface := range []string{"log", "config", "sqlite", "ui", "error"} {
 		t.Run(surface, func(t *testing.T) {
-			// Then raw device tokens and submitted pairing codes are not present.
+			_, err := newScaffoldApp().InspectSecretSurfaces(context.Background(), appshell.SecretMaterial{
+				DeviceToken: "raw-device-token",
+				PairingCode: "PAIR-123",
+			})
+			expectGoodRed(t, err)
 		})
 	}
 }
 
 func TestAC15CheckConnectionUpdatesVisibleStatusWithinTwoSecondsAfterResponse(t *testing.T) {
-	t.Skip(pendingLocalSyncAppShellSettings)
+	requireLocalSyncScaffoldAcceptance(t)
 
-	// Given the user clicks Check Connection and the cloud responds normally
-	// Then the app updates visible status within two seconds excluding external network latency.
+	_, err := newScaffoldApp().CheckConnectionWithin(context.Background(), 2*time.Second)
+	expectGoodRed(t, err)
 }
 
 func TestAC16StorageAndKeychainFailuresProduceRecoverableErrorsWithoutCrash(t *testing.T) {
-	t.Skip(pendingLocalSyncAppShellSettings)
+	requireLocalSyncScaffoldAcceptance(t)
 
-	for _, failure := range []string{"config read", "config write", "sqlite open", "sqlite write", "keychain read", "keychain write"} {
-		t.Run(failure, func(t *testing.T) {
-			// Then the app shows a recoverable error state and the process remains alive.
+	failures := []appshell.FailureMode{
+		appshell.FailureConfigRead,
+		appshell.FailureConfigWrite,
+		appshell.FailureSQLiteOpen,
+		appshell.FailureSQLiteWrite,
+		appshell.FailureKeychainRead,
+		appshell.FailureKeychainWrite,
+	}
+	for _, failure := range failures {
+		t.Run(string(failure), func(t *testing.T) {
+			_, err := newScaffoldApp().RecoverFromLocalFailure(context.Background(), failure)
+			expectGoodRed(t, err)
 		})
 	}
 }
 
 func TestAC17NativeUIRemainsCompactBackgroundUtility(t *testing.T) {
-	t.Skip(pendingLocalSyncAppShellSettings)
+	requireLocalSyncScaffoldAcceptance(t)
 
-	// Given the user opens the native UI
-	// Then the visible surface is limited to connection, pairing, status diagnostics,
-	// and controls, with no CRM dashboard, deal, customer, or conversation views.
+	_, err := (appui.Presenter{App: newScaffoldApp()}).Render(context.Background())
+	expectGoodRed(t, err)
 }
 
+func requireLocalSyncScaffoldAcceptance(t *testing.T) {
+	t.Helper()
+	if os.Getenv("LOCAL_SYNC_APP_SHELL_SETTINGS_ACCEPTANCE") != "1" {
+		t.Skip(pendingLocalSyncAppShellSettings)
+	}
+}
+
+func newScaffoldApp() *appshell.App {
+	return appshell.NewApp(appshell.Dependencies{})
+}
+
+func expectGoodRed(t *testing.T, err error) {
+	t.Helper()
+	if !errors.Is(err, appshell.ErrNotImplemented) {
+		t.Fatalf("acceptance test reached scaffold with error %v, want %v", err, appshell.ErrNotImplemented)
+	}
+	t.Fatalf("good red: %v", err)
+}
