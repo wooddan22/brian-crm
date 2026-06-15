@@ -22,6 +22,8 @@
   partial: AC-5, AC-13, AC-14, AC-16
   tests:
     - `go test ./client/...` passed
+    - `go test ./server/...` passed
+    - `npm run build` passed
     - `LOCAL_SYNC_APP_SHELL_SETTINGS_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC1|TestAC5|TestAC13|TestAC14|TestAC16'` passed
   notes: Added file-backed non-secret config, SQLite app-state persistence, startup rehydration, redaction helpers, Phase 1 acceptance coverage, and cached SQLite driver dependency.
 
