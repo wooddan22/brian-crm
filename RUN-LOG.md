@@ -82,6 +82,8 @@
   partial: UI confirmation for AC-6, AC-7, AC-9, AC-10, AC-11, AC-12
   tests:
     - `go test ./client/...` passed
+    - `go test ./server/...` passed
+    - `npm run build` passed
     - `LOCAL_SYNC_APP_SHELL_SETTINGS_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC'` passed
   notes: Added compact appui presenter command bindings over the app facade, utility-shell fields/actions/diagnostics, no-human-credential and no-CRM-surface presenter tests, and AC-17 acceptance coverage.
 
