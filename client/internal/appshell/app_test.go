@@ -326,6 +326,10 @@ func (s *memoryStateStore) AppendStatus(ctx context.Context, record appstate.Sta
 	}
 	s.history = append([]appstate.StatusRecord{record}, s.history...)
 	s.snapshot.LatestStatus = &s.history[0]
+	if record.CheckResult == appstate.CheckResultSuccess {
+		occurredAt := record.OccurredAt
+		s.snapshot.LastSuccessfulCheck = &occurredAt
+	}
 	return nil
 }
 

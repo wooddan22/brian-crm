@@ -188,7 +188,7 @@ func (a *App) LoadStartupView(ctx context.Context) (ViewModel, error) {
 	if err != nil {
 		return recoverableView("keychain read failed"), err
 	}
-	return a.viewModelFrom(cfg, snapshot, hasToken)
+	return a.viewModelFrom(ctx, cfg, snapshot, hasToken)
 }
 
 // SaveAPIURL persists a valid cloud API URL as non-secret config and refreshes
@@ -280,13 +280,92 @@ func (a *App) PairDevice(ctx context.Context, code string) (ViewModel, error) {
 // CheckConnection performs a reachability/authentication check and records
 // status without scanning, extracting, scheduling, or uploading messages.
 func (a *App) CheckConnection(ctx context.Context) (ViewModel, error) {
-	return ViewModel{}, ErrNotImplemented
+	cfg, err := a.loadConfig(ctx)
+	if err != nil {
+		return recoverableView("config read failed"), err
+	}
+	snapshot, err := a.loadSnapshot(ctx)
+	if err != nil {
+		return recoverableView("sqlite read failed"), err
+	}
+	token, hasToken, err := a.deviceToken()
+	if err != nil {
+		return recoverableView("keychain read failed"), err
+	}
+	secrets := SecretMaterial{DeviceToken: token}
+	if strings.TrimSpace(cfg.APIURL) == "" || !hasToken {
+		vm, loadErr := a.viewModelFrom(ctx, cfg, snapshot, hasToken)
+		if loadErr != nil {
+			return recoverableView("startup view failed"), loadErr
+		}
+		return vm, nil
+	}
+	if err := a.assertForbiddenSyncIdle(); err != nil {
+		return recoverableView("forbidden sync dependency was called"), err
+	}
+
+	preference := effectiveBackgroundPreference(cfg, snapshot)
+	if err := a.appendStatus(ctx, appstate.StatusRecord{
+		ID:              a.statusID("check-started"),
+		Kind:            appstate.StatusKindCheckStarted,
+		ConnectionState: appstate.ConnectionStateChecking,
+		CheckResult:     appstate.CheckResultUnknown,
+		Message:         "Checking cloud connection",
+		OccurredAt:      a.now(),
+	}); err != nil {
+		return recoverableView("sqlite write failed"), err
+	}
+
+	status, checkErr := a.deviceClient(cfg.APIURL).CheckDeviceConnection(ctx)
+	result, state := mapConnectionCheck(status, checkErr, preference)
+	sanitizedErr := ""
+	if checkErr != nil {
+		sanitizedErr, err = SanitizeText(checkErr.Error(), secrets)
+		if err != nil {
+			return recoverableView("check error sanitization failed"), err
+		}
+	}
+	occurredAt := status.CheckedAt.UTC()
+	if occurredAt.IsZero() {
+		occurredAt = a.now()
+	}
+	message := "Connection check completed"
+	if result == appstate.CheckResultSuccess {
+		message = "Connection check succeeded"
+	}
+	if err := a.appendStatus(ctx, appstate.StatusRecord{
+		ID:              a.statusID("check-finished"),
+		Kind:            appstate.StatusKindCheckFinished,
+		ConnectionState: state,
+		CheckResult:     result,
+		Message:         message,
+		Error:           sanitizedErr,
+		OccurredAt:      occurredAt,
+	}); err != nil {
+		return recoverableView("sqlite write failed"), err
+	}
+	if err := a.assertForbiddenSyncIdle(); err != nil {
+		return recoverableView("forbidden sync dependency was called"), err
+	}
+	vm, loadErr := a.LoadStartupView(ctx)
+	if loadErr != nil {
+		return vm, loadErr
+	}
+	if checkErr != nil {
+		return vm, errors.New(sanitizedErr)
+	}
+	return vm, nil
 }
 
 // CheckConnectionWithin performs Check Connection and exposes a deterministic
 // app-side completion boundary for responsiveness tests.
 func (a *App) CheckConnectionWithin(ctx context.Context, maxAppLatency time.Duration) (ViewModel, error) {
-	return ViewModel{}, ErrNotImplemented
+	started := time.Now()
+	vm, err := a.CheckConnection(ctx)
+	if maxAppLatency > 0 && time.Since(started) > maxAppLatency {
+		return vm, fmt.Errorf("check connection status update exceeded %s", maxAppLatency)
+	}
+	return vm, err
 }
 
 // StartBackgroundSync saves ready/enabled background intent without starting a
@@ -458,22 +537,38 @@ func (a *App) loadSnapshot(ctx context.Context) (appstate.Snapshot, error) {
 }
 
 func (a *App) hasDeviceToken() (bool, error) {
+	_, hasToken, err := a.deviceToken()
+	return hasToken, err
+}
+
+func (a *App) deviceToken() (string, bool, error) {
 	if a.deps.TokenStore == nil {
-		return false, nil
+		return "", false, nil
 	}
 	token, err := a.deps.TokenStore.DeviceToken()
 	if errors.Is(err, auth.ErrDeviceTokenNotFound) {
-		return false, nil
+		return "", false, nil
 	}
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
-	return strings.TrimSpace(token) != "", nil
+	token = strings.TrimSpace(token)
+	return token, token != "", nil
 }
 
 func (a *App) pairingClient(apiURL string) PairingClient {
 	if a.deps.PairingClient != nil {
 		return a.deps.PairingClient
+	}
+	return api.Client{
+		BaseURL:    strings.TrimRight(apiURL, "/"),
+		TokenStore: a.deps.TokenStore,
+	}
+}
+
+func (a *App) deviceClient(apiURL string) DeviceConnectionClient {
+	if a.deps.DeviceClient != nil {
+		return a.deps.DeviceClient
 	}
 	return api.Client{
 		BaseURL:    strings.TrimRight(apiURL, "/"),
@@ -569,14 +664,8 @@ func isTokenStoreError(err error) bool {
 		strings.Contains(message, "token store")
 }
 
-func (a *App) viewModelFrom(cfg appsettings.Config, snapshot appstate.Snapshot, hasToken bool) (ViewModel, error) {
-	preference := snapshot.BackgroundPreference
-	if preference == "" {
-		preference = appstate.BackgroundPreference(cfg.BackgroundPreference)
-	}
-	if preference == "" {
-		preference = appstate.BackgroundPreferencePaused
-	}
+func (a *App) viewModelFrom(ctx context.Context, cfg appsettings.Config, snapshot appstate.Snapshot, hasToken bool) (ViewModel, error) {
+	preference := effectiveBackgroundPreference(cfg, snapshot)
 	var lastResult appstate.CheckResult
 	var lastError string
 	if snapshot.LatestStatus != nil {
@@ -594,6 +683,7 @@ func (a *App) viewModelFrom(cfg appsettings.Config, snapshot appstate.Snapshot, 
 	}
 	diagnostics := Diagnostics{
 		APIURL:               cfg.APIURL,
+		DeviceName:           a.diagnosticDeviceName(ctx),
 		AppVersion:           a.deps.AppVersion,
 		ConnectionState:      state,
 		LastSuccessfulCheck:  snapshot.LastSuccessfulCheck,
@@ -601,7 +691,7 @@ func (a *App) viewModelFrom(cfg appsettings.Config, snapshot appstate.Snapshot, 
 		LastSanitizedError:   lastError,
 		BackgroundPreference: preference,
 	}
-	history, _ := a.statusHistory(context.Background())
+	history, _ := a.statusHistory(ctx)
 	return ViewModel{
 		APIURL:               cfg.APIURL,
 		ConnectionState:      state,
@@ -612,6 +702,54 @@ func (a *App) viewModelFrom(cfg appsettings.Config, snapshot appstate.Snapshot, 
 			{ID: "check_connection", Label: "Check Connection"},
 		},
 	}, nil
+}
+
+func effectiveBackgroundPreference(cfg appsettings.Config, snapshot appstate.Snapshot) appstate.BackgroundPreference {
+	preference := snapshot.BackgroundPreference
+	if preference == "" {
+		preference = appstate.BackgroundPreference(cfg.BackgroundPreference)
+	}
+	if preference == "" {
+		preference = appstate.BackgroundPreferencePaused
+	}
+	return preference
+}
+
+func (a *App) diagnosticDeviceName(ctx context.Context) string {
+	metadata, err := a.deviceMetadata(ctx)
+	if err != nil {
+		return ""
+	}
+	name := strings.TrimSpace(metadata.Name)
+	if name != "" {
+		return name
+	}
+	return strings.TrimSpace(metadata.Hostname)
+}
+
+func (a *App) assertForbiddenSyncIdle() error {
+	if a.deps.ForbiddenSync == nil {
+		return nil
+	}
+	return a.deps.ForbiddenSync.AssertNotCalled()
+}
+
+func mapConnectionCheck(status api.DeviceConnectionStatus, checkErr error, preference appstate.BackgroundPreference) (appstate.CheckResult, appstate.ConnectionState) {
+	switch {
+	case checkErr == nil && status.State == api.DeviceConnectionStateConnected:
+		if preference == appstate.BackgroundPreferencePaused {
+			return appstate.CheckResultSuccess, appstate.ConnectionStateSyncPaused
+		}
+		return appstate.CheckResultSuccess, appstate.ConnectionStateConnected
+	case errors.Is(checkErr, api.ErrDeviceUnauthorized) || status.State == api.DeviceConnectionStateUnauthorized:
+		return appstate.CheckResultUnauthorized, appstate.ConnectionStateUnauthorized
+	case errors.Is(checkErr, api.ErrCloudUnreachable) || status.State == api.DeviceConnectionStateUnreachable:
+		return appstate.CheckResultUnreachable, appstate.ConnectionStateCloudUnreachable
+	case checkErr != nil:
+		return appstate.CheckResultError, appstate.ConnectionStateCloudUnreachable
+	default:
+		return appstate.CheckResultError, appstate.ConnectionStateCloudUnreachable
+	}
 }
 
 func (a *App) statusHistory(ctx context.Context) ([]appstate.StatusRecord, error) {

@@ -241,15 +241,124 @@ func TestAC6ConnectionStatesAreDerivedFromConfigurationTokenCloudAndPreference(t
 func TestAC7SupportDiagnosticsIncludeUsefulStateAndExcludeToken(t *testing.T) {
 	requireLocalSyncScaffoldAcceptance(t)
 
-	_, err := newScaffoldApp().Diagnostics(context.Background())
-	expectGoodRed(t, err)
+	ctx := context.Background()
+	app, _, state, tokens := newPhase2PairingAcceptanceApp(t, "https://crm.example.test")
+	tokens.token = "raw-device-token"
+	if err := state.SaveBackgroundPreference(ctx, appstate.BackgroundPreferenceEnabled); err != nil {
+		t.Fatalf("SaveBackgroundPreference() error = %v", err)
+	}
+	checkedAt := time.Date(2026, 6, 15, 12, 30, 0, 0, time.UTC)
+	if err := state.AppendStatus(ctx, appstate.StatusRecord{
+		ID:              "check-success",
+		Kind:            appstate.StatusKindCheckFinished,
+		ConnectionState: appstate.ConnectionStateConnected,
+		CheckResult:     appstate.CheckResultSuccess,
+		Message:         "Connection check succeeded",
+		OccurredAt:      checkedAt,
+	}); err != nil {
+		t.Fatalf("AppendStatus() error = %v", err)
+	}
+
+	diagnostics, err := app.Diagnostics(ctx)
+	if err != nil {
+		t.Fatalf("Diagnostics() error = %v", err)
+	}
+	if diagnostics.APIURL != "https://crm.example.test" {
+		t.Fatalf("diagnostic APIURL = %q, want configured URL", diagnostics.APIURL)
+	}
+	if diagnostics.DeviceName != "Acceptance Mac" {
+		t.Fatalf("diagnostic device name = %q, want metadata name", diagnostics.DeviceName)
+	}
+	if diagnostics.AppVersion != "test" {
+		t.Fatalf("diagnostic app version = %q, want test", diagnostics.AppVersion)
+	}
+	if diagnostics.ConnectionState != appstate.ConnectionStateConnected {
+		t.Fatalf("diagnostic state = %q, want connected", diagnostics.ConnectionState)
+	}
+	if diagnostics.LastSuccessfulCheck == nil || !diagnostics.LastSuccessfulCheck.Equal(checkedAt) {
+		t.Fatalf("last successful check = %v, want %v", diagnostics.LastSuccessfulCheck, checkedAt)
+	}
+	if diagnostics.LastCheckResult != appstate.CheckResultSuccess {
+		t.Fatalf("last check result = %q, want success", diagnostics.LastCheckResult)
+	}
+	if diagnostics.BackgroundPreference != appstate.BackgroundPreferenceEnabled {
+		t.Fatalf("background preference = %q, want enabled", diagnostics.BackgroundPreference)
+	}
+	for _, surface := range []string{diagnostics.APIURL, diagnostics.DeviceName, diagnostics.LastSanitizedError} {
+		if strings.Contains(surface, "raw-device-token") {
+			t.Fatalf("diagnostic leaked device token: %q", surface)
+		}
+	}
 }
 
 func TestAC8CheckConnectionUpdatesCloudStatusHistoryWithoutScanningOrUploading(t *testing.T) {
 	requireLocalSyncScaffoldAcceptance(t)
 
-	_, err := newScaffoldApp().CheckConnection(context.Background())
-	expectGoodRed(t, err)
+	ctx := context.Background()
+	var sawCheck bool
+	var authorization string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Fatalf("method = %s, want GET", r.Method)
+		}
+		if r.URL.Path != "/api/sync-devices/current" {
+			t.Fatalf("path = %s, want device connection endpoint", r.URL.Path)
+		}
+		sawCheck = true
+		authorization = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"device":{"id":"device-1","user_id":"user-1"}}`))
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	config := appsettings.NewFileStore(filepath.Join(dir, "config.json"))
+	state := appstate.NewSQLiteStore(filepath.Join(dir, "app-state.sqlite"))
+	tokens := &phase1TokenStore{token: "raw-device-token"}
+	sentinel := &acceptanceForbiddenSyncSentinel{}
+	app := appshell.NewApp(appshell.Dependencies{
+		ConfigStore:   config,
+		StateStore:    state,
+		TokenStore:    tokens,
+		ForbiddenSync: sentinel,
+		AppVersion:    "test",
+	})
+	if err := config.Save(ctx, appsettings.Config{APIURL: server.URL, BackgroundPreference: appsettings.BackgroundPreferencePaused}); err != nil {
+		t.Fatalf("config Save() error = %v", err)
+	}
+	if err := state.SaveBackgroundPreference(ctx, appstate.BackgroundPreferenceEnabled); err != nil {
+		t.Fatalf("SaveBackgroundPreference() error = %v", err)
+	}
+
+	vm, err := app.CheckConnection(ctx)
+	if err != nil {
+		t.Fatalf("CheckConnection() error = %v", err)
+	}
+	if !sawCheck {
+		t.Fatalf("cloud check endpoint was not called")
+	}
+	if authorization != "Bearer raw-device-token" {
+		t.Fatalf("Authorization = %q, want device bearer token", authorization)
+	}
+	if vm.ConnectionState != appstate.ConnectionStateConnected {
+		t.Fatalf("ConnectionState = %q, want connected", vm.ConnectionState)
+	}
+	history, err := state.ListStatusHistory(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListStatusHistory() error = %v", err)
+	}
+	if len(history) < 2 {
+		t.Fatalf("status history length = %d, want started and finished records", len(history))
+	}
+	if history[0].Kind != appstate.StatusKindCheckFinished || history[0].CheckResult != appstate.CheckResultSuccess {
+		t.Fatalf("latest status = %#v, want successful check finish", history[0])
+	}
+	if strings.Contains(history[0].Message, "raw-device-token") || strings.Contains(history[0].Error, "raw-device-token") {
+		t.Fatalf("status history leaked device token: %#v", history[0])
+	}
+	if sentinel.assertCalls == 0 {
+		t.Fatalf("forbidden sync sentinel was not checked")
+	}
 }
 
 func TestAC9StartSavesBackgroundPreferenceWithoutStartingSchedulerOrExtraction(t *testing.T) {
@@ -341,10 +450,42 @@ func TestAC14SecretHandlingRedactsTokenAndPairingCodeEverywhere(t *testing.T) {
 
 func TestAC15CheckConnectionUpdatesVisibleStatusWithinTwoSecondsAfterResponse(t *testing.T) {
 	requireLocalSyncScaffoldAcceptance(t)
-	t.Skip("pending: AC-15 Check Connection responsiveness completes in Phase 4")
 
-	_, err := newScaffoldApp().CheckConnectionWithin(context.Background(), 2*time.Second)
-	expectGoodRed(t, err)
+	ctx := context.Background()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"device":{"id":"device-1","user_id":"user-1"}}`))
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	config := appsettings.NewFileStore(filepath.Join(dir, "config.json"))
+	state := appstate.NewSQLiteStore(filepath.Join(dir, "app-state.sqlite"))
+	app := appshell.NewApp(appshell.Dependencies{
+		ConfigStore: config,
+		StateStore:  state,
+		TokenStore:  &phase1TokenStore{token: "raw-device-token"},
+		AppVersion:  "test",
+	})
+	if err := config.Save(ctx, appsettings.Config{APIURL: server.URL, BackgroundPreference: appsettings.BackgroundPreferencePaused}); err != nil {
+		t.Fatalf("config Save() error = %v", err)
+	}
+	if err := state.SaveBackgroundPreference(ctx, appstate.BackgroundPreferenceEnabled); err != nil {
+		t.Fatalf("SaveBackgroundPreference() error = %v", err)
+	}
+
+	started := time.Now()
+	vm, err := app.CheckConnectionWithin(ctx, 2*time.Second)
+	elapsed := time.Since(started)
+	if err != nil {
+		t.Fatalf("CheckConnectionWithin() error = %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("CheckConnectionWithin() elapsed = %v, want <= 2s", elapsed)
+	}
+	if vm.ConnectionState != appstate.ConnectionStateConnected {
+		t.Fatalf("ConnectionState = %q, want connected", vm.ConnectionState)
+	}
 }
 
 func TestAC16StorageAndKeychainFailuresProduceRecoverableErrorsWithoutCrash(t *testing.T) {
@@ -526,6 +667,15 @@ type acceptanceMetadataProvider struct {
 
 func (p acceptanceMetadataProvider) Metadata(ctx context.Context) (api.DeviceMetadata, error) {
 	return p.metadata, nil
+}
+
+type acceptanceForbiddenSyncSentinel struct {
+	assertCalls int
+}
+
+func (s *acceptanceForbiddenSyncSentinel) AssertNotCalled() error {
+	s.assertCalls++
+	return nil
 }
 
 func assertNoSecretSurface(t *testing.T, report appshell.SecretSurfaceReport, secrets ...string) {
