@@ -1,97 +1,37 @@
-# Run Log: Local Sync App Shell + Settings
+# Run Log: Local Watermark Store
 
-**Branch:** codex-local-sync-app-shell-settings
-**Started:** 2026-06-15
+**Branch:** local-watermark-store
+**Started:** 2026-06-16
 **Mode:** phase-orchestration
 
 ## Approved envelope
-- Requirements: `docs/local-sync-app-shell-settings/requirements.md`
-- Acceptance suite: `client/tests/acceptance/local_sync_app_shell_settings_acceptance_test.go`
-- Scaffold: `docs/local-sync-app-shell-settings/scaffold.md`
-- Phase plan: `docs/local-sync-app-shell-settings/implementation-plan.md`
+- Requirements: `docs/local-watermark-store/requirements.md` (`[x] Approved`)
+- Acceptance suite: `client/tests/acceptance/local_watermark_store_acceptance_test.go`
+- Scaffold: `docs/local-watermark-store/scaffold.md`
+- Phase plan: `docs/local-watermark-store/implementation-plan.md` (`[x] Approved`)
 
 ## Initial state
-- User stated scaffolding phase is complete and requested implementation of all phases.
-- Requirements are marked approved.
-- Scaffold and implementation plan files exist with the expected AC map and good-red scaffold note; markdown status checkboxes were not flipped, so this run treats the current user request as approval to proceed against the fixed envelope.
+- User stated scaffolding is finished and requested agentic coding.
+- Scaffold document still has unchecked Reviewed/Approved boxes, but records 17/17 acceptance tests resolving and reaching good red.
+- Confirmed good red on 2026-06-16:
+  - `go test ./client/internal/watermark` passed with no test files.
+  - `go test ./client/tests/acceptance` passed with Local Watermark Store acceptance tests skipped by default.
+  - `LOCAL_WATERMARK_STORE_ACCEPTANCE=1 go test ./client/tests/acceptance` failed only through `local watermark store not implemented` scaffold paths.
+- Branch deviation: `git switch -c feature/local-watermark-store` failed due local Git ref namespace creation error, so this run continues on the existing dedicated `local-watermark-store` branch.
 
 ## Phase results
-- phase: Phase 1 - Local Persistence And Startup State
-  status: complete
-  acs_closed: AC-1
-  partial: AC-5, AC-13, AC-14, AC-16
-  tests:
-    - `go test ./client/...` passed
-    - `go test ./server/...` passed
-    - `npm run build` passed
-    - `LOCAL_SYNC_APP_SHELL_SETTINGS_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC1|TestAC5|TestAC13|TestAC14|TestAC16'` passed
-  notes: Added file-backed non-secret config, SQLite app-state persistence, startup rehydration, redaction helpers, Phase 1 acceptance coverage, and cached SQLite driver dependency.
-- phase: Phase 2 - Pairing Flow And Secret Boundary
-  status: complete
-  acs_closed: AC-2, AC-3
-  partial: AC-4, AC-5, AC-14, AC-16
-  tests:
-    - `go test ./client/...` passed
-    - `go test ./server/...` passed
-    - `npm run build` passed
-    - `LOCAL_SYNC_APP_SHELL_SETTINGS_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC1|TestAC2|TestAC3|TestAC4|TestAC5|TestAC13|TestAC14|TestAC16'` passed
-  notes: Added app-facade pairing exchange through the configured API URL, Keychain-only token save/no-save assertions, sanitized pairing status records, device metadata injection, and human-credential guard coverage.
-- phase: Phase 3 - Device-Authenticated Cloud Check And Self-Revoke Contract
-  status: complete
-  acs_closed: none
-  partial: AC-8, AC-11, AC-12, AC-14, AC-16
-  tests:
-    - `go test ./client/...` passed
-    - `go test ./server/...` passed
-    - `npm run build` passed
-    - `LOCAL_SYNC_APP_SHELL_SETTINGS_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC1|TestAC2|TestAC3|TestAC4|TestAC5|TestAC13|TestAC14|TestAC16'` passed
-  notes: Added device-token-authenticated current-device check and self-revoke client methods, server service behavior, and current-device route coverage without app-facade orchestration.
-- phase: Phase 4 - Connection State, Diagnostics, And Check Connection
-  status: complete
-  acs_closed: AC-5, AC-6, AC-7, AC-8, AC-13, AC-15
-  partial: AC-14, AC-16
-  tests:
-    - `go test ./client/...` passed
-    - `go test ./server/...` passed
-    - `npm run build` passed
-    - `LOCAL_SYNC_APP_SHELL_SETTINGS_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC1|TestAC2|TestAC3|TestAC4|TestAC5|TestAC6|TestAC7|TestAC8|TestAC13|TestAC14|TestAC15|TestAC16'` passed
-  notes: Added app-facade connection-state derivation, diagnostics, Check Connection cloud status history, no-scan/no-upload sentinels, restart behavior, and responsiveness coverage.
-- phase: Phase 5 - Background Preference Start Stop
-  status: complete
-  acs_closed: AC-9, AC-10
-  partial: AC-13 reinforced, AC-16
-  tests:
-    - `go test ./client/...` passed
-    - `go test ./server/...` passed
-    - `npm run build` passed
-    - `LOCAL_SYNC_APP_SHELL_SETTINGS_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC1|TestAC2|TestAC3|TestAC4|TestAC5|TestAC6|TestAC7|TestAC8|TestAC9|TestAC10|TestAC13|TestAC14|TestAC15|TestAC16'` passed
-  notes: Added Start/Stop app-facade controls that persist background preference only, preserve API URL and Keychain token, retain preference across restart, and assert no scheduler/extraction behavior.
-- phase: Phase 6 - Disconnect Flow
-  status: complete
-  acs_closed: AC-11, AC-12
-  partial: AC-14, AC-16
-  tests:
-    - `go test ./client/...` passed
-    - `go test ./server/...` passed
-    - `npm run build` passed
-    - `LOCAL_SYNC_APP_SHELL_SETTINGS_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC1|TestAC2|TestAC3|TestAC4|TestAC5|TestAC6|TestAC7|TestAC8|TestAC9|TestAC10|TestAC11|TestAC12|TestAC13|TestAC14|TestAC15|TestAC16'` passed
-  notes: Added Disconnect app-facade orchestration over self-revoke, guaranteed local token deletion attempt, sanitized revocation-failure status history, recoverable token deletion failures, and final Not paired state derivation.
-- phase: Phase 7 - Wails Utility Shell
-  status: complete
-  acs_closed: AC-4, AC-14, AC-16, AC-17
-  partial: UI confirmation for AC-6, AC-7, AC-9, AC-10, AC-11, AC-12
-  tests:
-    - `go test ./client/...` passed
-    - `go test ./server/...` passed
-    - `npm run build` passed
-    - `LOCAL_SYNC_APP_SHELL_SETTINGS_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC'` passed
-  notes: Added compact appui presenter command bindings over the app facade, utility-shell fields/actions/diagnostics, no-human-credential and no-CRM-surface presenter tests, and AC-17 acceptance coverage.
 
 ## Soft flags
-- type: interface-fix
-  phase: Phase 7 - Wails Utility Shell
-  what: Expanded the local `appui.ShellApp` interface from startup render only to include the facade commands exposed by the Wails-facing presenter.
-  why: Phase 7 required presenter/Wails-facing tests for API URL save, pair, Check Connection, Start/Stop, and Disconnect; the app facade already owned those contracts.
-  check: Confirm future Wails binding generation uses the presenter methods directly or keeps an equivalent command surface.
+- type: process-deviation
+  phase: setup
+  what: Treated the user's "scaffolding finished" request as approval to proceed despite stale scaffold status checkboxes.
+  why: Requirements and phase plan are approved, scaffold reports good red, and the suite was independently confirmed good red.
+  check: Confirm `docs/local-watermark-store/scaffold.md` status should be marked reviewed/approved.
+- type: process-deviation
+  phase: setup
+  what: Continued on `local-watermark-store` instead of creating `feature/local-watermark-store`.
+  why: The existing branch is dedicated to this feature and Git could not create the requested `feature/*` ref namespace in this checkout.
+  check: Confirm branch naming is acceptable before merge.
 
 ## Hard ejects
+
