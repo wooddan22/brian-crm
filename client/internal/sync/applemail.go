@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +18,12 @@ var ErrAppleMailSyncNotImplemented = errors.New("apple mail sync scaffold not im
 var ErrAppleMailSyncUnsafeOutcome = errors.New("apple mail sync unsafe cloud outcome")
 var ErrAppleMailSyncSourceFailure = errors.New("apple mail sync source failure")
 var ErrAppleMailSyncMissingWatermarkStore = errors.New("apple mail sync watermark store is required")
+
+var (
+	appleMailSyncBearerTokenPattern = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+`)
+	appleMailSyncPairingCodePattern = regexp.MustCompile(`\bPAIR-[A-Za-z0-9._-]+`)
+	appleMailSyncHeaderPattern      = regexp.MustCompile(`(?i)(message-id|references|in-reply-to|authorization)\s*:\s*[^\r\n]+`)
+)
 
 // AppleMailSyncChunkRequest describes one cloud-upload outcome and proposed
 // Apple Mail cursor advancement. Implementations must advance the watermark
@@ -78,7 +85,7 @@ func RunAppleMailSyncChunk(ctx context.Context, request AppleMailSyncChunkReques
 
 	if request.ScanErr != nil {
 		return AppleMailSyncChunkResult{Cursor: request.PreviousCursor},
-			fmt.Errorf("%w: %v", ErrAppleMailSyncSourceFailure, request.ScanErr)
+			fmt.Errorf("%w: %s", ErrAppleMailSyncSourceFailure, sanitizeAppleMailSyncDiagnostic(request.ScanErr.Error()))
 	}
 
 	itemResults, unsafeErr := appleMailWatermarkItemResults(request.Messages, request.Cloud.ItemResults)
@@ -113,7 +120,7 @@ func RunAppleMailSyncChunk(ctx context.Context, request AppleMailSyncChunkReques
 		Cursor:            cursor,
 	}
 	if request.Cloud.RequestErr != nil {
-		return result, fmt.Errorf("%w: %v", ErrAppleMailSyncUnsafeOutcome, request.Cloud.RequestErr)
+		return result, fmt.Errorf("%w: %s", ErrAppleMailSyncUnsafeOutcome, sanitizeAppleMailSyncDiagnostic(request.Cloud.RequestErr.Error()))
 	}
 	if unsafeErr != nil {
 		return result, unsafeErr
@@ -246,10 +253,37 @@ func appleMailWatermarkItemResults(messages []localmail.Message, results []Apple
 			Result:          status,
 		})
 		if appleMailUnsafeStatus(status) && unsafeErr == nil {
-			unsafeErr = fmt.Errorf("%w: source_message_id %q result %q", ErrAppleMailSyncUnsafeOutcome, message.SourceMessageID, status)
+			unsafeErr = fmt.Errorf("%w: source_message_id %q result %q",
+				ErrAppleMailSyncUnsafeOutcome,
+				sanitizeAppleMailSyncDiagnostic(message.SourceMessageID),
+				sanitizeAppleMailSyncDiagnostic(string(status)))
 		}
 	}
 	return itemResults, unsafeErr
+}
+
+func sanitizeAppleMailSyncDiagnostic(input string) string {
+	sanitized := appleMailSyncHeaderPattern.ReplaceAllString(input, "[redacted-header]")
+	sanitized = appleMailSyncBearerTokenPattern.ReplaceAllString(sanitized, "[redacted-token]")
+	sanitized = appleMailSyncPairingCodePattern.ReplaceAllString(sanitized, "[redacted-pairing-code]")
+	if looksLikeAppleMailSyncBodyDiagnostic(sanitized) {
+		return "[redacted-mail-content]"
+	}
+	sanitized = strings.TrimSpace(sanitized)
+	if sanitized == "" {
+		return "[redacted]"
+	}
+	return sanitized
+}
+
+func looksLikeAppleMailSyncBodyDiagnostic(input string) bool {
+	lowered := strings.ToLower(input)
+	for _, signal := range []string{"body", "secret", "customer"} {
+		if strings.Contains(lowered, signal) {
+			return true
+		}
+	}
+	return false
 }
 
 func appleMailWatermarkStatus(status api.UploadStatus) watermark.ItemResultStatus {

@@ -142,6 +142,31 @@
     - `go test ./client/...` passed
   notes:
     - Implemented Apple Mail stream mapping, cursor envelope encode/decode, API upload-result mapping, request failure no-advance, unsafe item no-advance, invalid/quarantine pass-through, and source-level scan failure no-advance in the sync adapter only. Final observability/privacy harness integration remains for Phase 6.
+- phase: Phase 6 - Observability, Privacy, And Acceptance Harness Integration
+  status: COMPLETE
+  completed: 2026-06-16
+  tests_added:
+    - `client/internal/localmail/applemail_test.go`
+    - `client/internal/sync/applemail_test.go`
+    - `client/tests/acceptance/apple_mail_reader_mvp_acceptance_test.go`
+  acceptance_switched_on:
+    - AC-22
+    - AC-23
+    - final confirmation AC-1 through AC-21
+  acs_closed:
+    - AC-22
+    - AC-23
+  final_confirmation:
+    - AC-1 through AC-21
+  verification:
+    - `go test ./client/internal/localmail ./client/internal/sync ./client/internal/watermark` passed
+    - `APPLE_MAIL_READER_MVP_ACCEPTANCE=1 go test ./client/tests/acceptance -run '^TestAC'` passed, 23/23 AC-tagged tests
+    - `APPLE_MAIL_READER_MVP_ACCEPTANCE=1 go test ./client/...` passed
+    - `go test ./client/...` passed
+  notes:
+    - Wired the fixture-backed acceptance harness to real reader and sync boundaries, including a temporary SQLite watermark store for chunk outcome checks.
+    - Added mixed metadata aggregation coverage and final privacy checks across compatibility, scan, attachment, direction, and sync failure diagnostic surfaces.
+    - Production Apple Mail filesystem/source adapters remain deferred; the MVP harness documents and verifies fixture-backed store assumptions only.
 
 ## Soft flags
 - type: process-deviation
@@ -174,5 +199,10 @@
   what: Durable watermark-store advancement for AC-21 is verified by focused `client/internal/sync` tests rather than by committing a change to the pre-existing untracked acceptance harness artifact.
   why: The acceptance file was already untracked in the worktree; staging a harness edit would also stage the entire prior acceptance scaffold, violating the Phase 5-only commit boundary.
   check: Ensure the acceptance harness artifact is owned/tracked before Phase 6 final integration if black-box durable store verification is required there.
+- type: unverified
+  phase: Phase 6
+  what: Final integration uses fixture-backed Apple Mail stores and a temporary SQLite watermark store, not real production Mail filesystem sources.
+  why: The approved MVP acceptance strategy excludes real Apple Mail databases, Full Disk Access prompts, and cloud calls from the suite.
+  check: Verify production source adapters and real Mail fixture coverage before replacing the fixture-backed reader boundary.
 
 ## Hard ejects

@@ -664,6 +664,104 @@ func TestAppleMailBodyAndHeaderWarningMetadata(t *testing.T) {
 	}
 }
 
+func TestAppleMailScanMetadataAggregatesMixedOutcomes(t *testing.T) {
+	emitted := appleMailTestRecord(929, "inbox", "emitted", time.Date(2026, 6, 15, 16, 45, 0, 0, time.UTC))
+	corrupt := appleMailTestRecord(930, "inbox", "skipped-corrupt", time.Date(2026, 6, 15, 16, 50, 0, 0, time.UTC))
+	corrupt.CorruptBody = true
+	malformed := appleMailTestRecord(931, "inbox", "emitted-with-header-warning", time.Date(2026, 6, 15, 16, 55, 0, 0, time.UTC))
+	malformed.MalformedHeaders = true
+
+	result, err := AppleMailReader{}.Scan(context.Background(), AppleMailScanRequest{
+		Store: AppleMailStore{
+			Layout:           "macos15-sequoia",
+			UnsupportedCount: 2,
+			PermissionErrors: 3,
+			SchemaErrors:     4,
+			Messages:         []AppleMailRecord{emitted, corrupt, malformed},
+		},
+		BatchSize: 100,
+	})
+	if err != nil {
+		t.Fatalf("Scan() error = %v", err)
+	}
+	if result.Metadata.Scanned != 3 || result.Metadata.Emitted != 2 || result.Metadata.Skipped != 1 {
+		t.Fatalf("metadata = %#v, want scanned=3 emitted=2 skipped=1", result.Metadata)
+	}
+	if result.Metadata.Unsupported != 2 || result.Metadata.PermissionErrors != 3 || result.Metadata.SchemaErrors != 4 {
+		t.Fatalf("metadata = %#v, want source error counters preserved", result.Metadata)
+	}
+	if result.Metadata.BodyWarnings != 1 || result.Metadata.HeaderWarnings != 1 {
+		t.Fatalf("metadata = %#v, want body/header warning counts", result.Metadata)
+	}
+}
+
+func TestAppleMailDiagnosticsAreSanitizedAcrossReaderSurfaces(t *testing.T) {
+	forbidden := []string{
+		"Customer body secret",
+		"Bearer ",
+		"raw-token",
+		"PAIR-",
+		"Message-ID:",
+		"References:",
+		"In-Reply-To:",
+		"Authorization:",
+	}
+	store := AppleMailStore{
+		Layout: "macos15-sequoia",
+		Mailboxes: []AppleMailMailbox{
+			{ID: "custom", Role: "custom"},
+		},
+		DiagnosticInputs: []string{
+			"Customer body secret should not appear",
+			"Authorization: Bearer raw-token",
+			"PAIR-SECRET",
+			"Message-ID: <privacy@example.test>",
+			"References: <a@example.test> <b@example.test>",
+			"In-Reply-To: <a@example.test>",
+			"schema column missing",
+		},
+		Messages: []AppleMailRecord{{
+			RowID:                932,
+			SourceAccount:        "work@example.test",
+			SourceMailbox:        "custom",
+			SourceMessageID:      "privacy-surface",
+			OccurredAt:           time.Date(2026, 6, 15, 17, 0, 0, 0, time.UTC),
+			From:                 Address{Email: "external@example.test"},
+			To:                   []Address{{Email: "work@example.test"}},
+			BodyText:             "Customer body secret should not appear",
+			RawHeaders:           map[string]string{"Message-ID": "not an rfc id"},
+			HasAttachmentBinary:  true,
+			AttachmentParseError: errors.New("binary:/Users/example/raw-image.png Authorization: Bearer raw-token PAIR-SECRET"),
+			MalformedHeaders:     true,
+		}},
+	}
+
+	report, err := AppleMailReader{}.ProbeCompatibility(context.Background(), store)
+	if err != nil {
+		t.Fatalf("ProbeCompatibility() error = %v", err)
+	}
+	result, err := AppleMailReader{}.Scan(context.Background(), AppleMailScanRequest{Store: store, BatchSize: 100})
+	if err != nil {
+		t.Fatalf("Scan() error = %v", err)
+	}
+
+	surfaces := append([]string{}, report.Diagnostics...)
+	surfaces = append(surfaces, result.Diagnostics...)
+	surfaces = append(surfaces, result.AttachmentDiagnostics...)
+	if len(surfaces) == 0 {
+		t.Fatalf("diagnostic surfaces empty, want compatibility, scan, direction, header, and attachment diagnostics")
+	}
+	joined := strings.Join(surfaces, "\n")
+	for _, value := range forbidden {
+		if strings.Contains(joined, value) {
+			t.Fatalf("diagnostic surfaces leaked %q in %q", value, joined)
+		}
+	}
+	if !strings.Contains(joined, "schema column missing") {
+		t.Fatalf("diagnostic surfaces = %q, want non-sensitive schema detail retained", joined)
+	}
+}
+
 func appleMailTestRecord(rowID int64, mailbox, sourceMessageID string, occurredAt time.Time) AppleMailRecord {
 	return AppleMailRecord{
 		RowID:           rowID,

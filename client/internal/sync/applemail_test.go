@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -254,6 +255,79 @@ func TestAppleMailCloudOutcomeFromUploadResultsMapsAPIResults(t *testing.T) {
 	}
 }
 
+func TestRunAppleMailSyncChunkSanitizesFailureDiagnostics(t *testing.T) {
+	ctx := context.Background()
+	previous := testAppleMailSyncCursor("inbox", 100, "m100")
+	proposed := testAppleMailSyncCursor("inbox", 101, "m101")
+	forbiddenDetail := "Customer body secret should not appear Authorization: Bearer raw-token PAIR-SECRET Message-ID: <privacy@example.test>"
+
+	t.Run("request failure", func(t *testing.T) {
+		store := watermark.NewSQLiteStore(t.TempDir())
+		result, err := RunAppleMailSyncChunk(ctx, AppleMailSyncChunkRequest{
+			Store:          store,
+			Messages:       testAppleMailSyncMessages("work@example.test", "inbox", "m101"),
+			PreviousCursor: previous,
+			ProposedCursor: proposed,
+			Cloud:          AppleMailCloudOutcome{RequestErr: errors.New(forbiddenDetail)},
+		})
+		if !errors.Is(err, ErrAppleMailSyncUnsafeOutcome) {
+			t.Fatalf("RunAppleMailSyncChunk() error = %v, want ErrAppleMailSyncUnsafeOutcome", err)
+		}
+		if result.WatermarkAdvanced {
+			t.Fatalf("WatermarkAdvanced = true, want false")
+		}
+		assertAppleMailSyncNoForbiddenDiagnostics(t, err.Error())
+	})
+
+	t.Run("scan failure", func(t *testing.T) {
+		store := watermark.NewSQLiteStore(t.TempDir())
+		result, err := RunAppleMailSyncChunk(ctx, AppleMailSyncChunkRequest{
+			Store:          store,
+			Messages:       testAppleMailSyncMessages("work@example.test", "inbox", "m101"),
+			PreviousCursor: previous,
+			ProposedCursor: proposed,
+			ScanErr:        errors.New(forbiddenDetail),
+			Cloud: AppleMailCloudOutcome{ItemResults: []AppleMailItemResult{
+				{SourceMessageID: "m101", Result: "created"},
+			}},
+		})
+		if !errors.Is(err, ErrAppleMailSyncSourceFailure) {
+			t.Fatalf("RunAppleMailSyncChunk() error = %v, want ErrAppleMailSyncSourceFailure", err)
+		}
+		if result.WatermarkAdvanced {
+			t.Fatalf("WatermarkAdvanced = true, want false")
+		}
+		assertAppleMailSyncNoForbiddenDiagnostics(t, err.Error())
+	})
+
+	t.Run("unsafe item", func(t *testing.T) {
+		store := watermark.NewSQLiteStore(t.TempDir())
+		result, err := RunAppleMailSyncChunk(ctx, AppleMailSyncChunkRequest{
+			Store: store,
+			Messages: []localmail.Message{{
+				ClientMessageID:  "apple_mail:work@example.test:inbox:m101",
+				SourceSystem:     "apple_mail",
+				SourceAccount:    "work@example.test",
+				SourceMailbox:    "inbox",
+				SourceMessageID:  "Message-ID: <privacy@example.test>",
+				SourceOccurredAt: testAppleMailSyncTime(101).Format(time.RFC3339Nano),
+			}},
+			PreviousCursor: previous,
+			ProposedCursor: proposed,
+			Cloud: AppleMailCloudOutcome{ItemResults: []AppleMailItemResult{
+				{SourceMessageID: "Message-ID: <privacy@example.test>", Result: "error Bearer raw-token PAIR-SECRET"},
+			}},
+		})
+		if !errors.Is(err, ErrAppleMailSyncUnsafeOutcome) {
+			t.Fatalf("RunAppleMailSyncChunk() error = %v, want ErrAppleMailSyncUnsafeOutcome", err)
+		}
+		if result.WatermarkAdvanced {
+			t.Fatalf("WatermarkAdvanced = true, want false")
+		}
+		assertAppleMailSyncNoForbiddenDiagnostics(t, err.Error())
+	})
+}
+
 func testAppleMailSyncMessages(account, mailbox string, ids ...string) []localmail.Message {
 	messages := make([]localmail.Message, 0, len(ids))
 	for _, id := range ids {
@@ -267,6 +341,22 @@ func testAppleMailSyncMessages(account, mailbox string, ids ...string) []localma
 		})
 	}
 	return messages
+}
+
+func assertAppleMailSyncNoForbiddenDiagnostics(t *testing.T, surface string) {
+	t.Helper()
+	for _, forbidden := range []string{
+		"Customer body secret",
+		"Bearer ",
+		"raw-token",
+		"PAIR-",
+		"Message-ID:",
+		"Authorization:",
+	} {
+		if strings.Contains(surface, forbidden) {
+			t.Fatalf("diagnostic surface leaked %q in %q", forbidden, surface)
+		}
+	}
 }
 
 func testAppleMailSyncCursor(mailbox string, rowID int64, tieBreaker string) localmail.AppleMailCursor {
