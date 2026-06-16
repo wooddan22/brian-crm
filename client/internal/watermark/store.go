@@ -8,10 +8,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sync"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 )
+
+var errInjectedAtomicWriteFailure = errors.New("injected atomic watermark write failure")
 
 // Store persists and coordinates local source-stream watermark state.
 type Store interface {
@@ -38,7 +42,9 @@ type StreamLock interface {
 // SQLiteStore is the local app-data-rooted watermark store. The scaffold
 // exposes its public contract before the SQLite implementation is built.
 type SQLiteStore struct {
-	AppDataDir string
+	AppDataDir          string
+	mu                  sync.Mutex
+	failNextAtomicWrite map[string]bool
 }
 
 // NewSQLiteStore returns a local watermark store rooted in the Wails app data
@@ -140,7 +146,90 @@ func (s *SQLiteStore) AdvanceAfterBatch(ctx context.Context, attempt BatchAdvanc
 	if err := ctx.Err(); err != nil {
 		return AdvanceResult{}, err
 	}
-	return AdvanceResult{}, ErrNotImplemented
+	if err := validateStream(attempt.Stream); err != nil {
+		return AdvanceResult{}, err
+	}
+	if err := validateCursorForStream(attempt.Stream, attempt.ExpectedCursor); err != nil {
+		return AdvanceResult{}, err
+	}
+	if err := validateCursorForStream(attempt.Stream, attempt.ProposedCursor); err != nil {
+		return AdvanceResult{}, err
+	}
+	if attempt.RequestErr != nil || attempt.TimedOut {
+		cursor, err := s.currentCursorOrExpected(ctx, attempt.Stream, attempt.ExpectedCursor)
+		if err != nil {
+			return AdvanceResult{}, err
+		}
+		return AdvanceResult{Cursor: cursor}, nil
+	}
+
+	quarantines, unsafe, err := quarantinesForBatch(attempt.ItemResults, attempt.Quarantines)
+	if err != nil {
+		cursor, loadErr := s.currentCursorOrExpected(ctx, attempt.Stream, attempt.ExpectedCursor)
+		if loadErr != nil {
+			return AdvanceResult{}, loadErr
+		}
+		return AdvanceResult{Cursor: cursor}, err
+	}
+	if unsafe {
+		cursor, err := s.currentCursorOrExpected(ctx, attempt.Stream, attempt.ExpectedCursor)
+		if err != nil {
+			return AdvanceResult{}, err
+		}
+		return AdvanceResult{Cursor: cursor}, nil
+	}
+
+	db, err := s.open(ctx)
+	if err != nil {
+		return AdvanceResult{}, err
+	}
+	defer db.Close()
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return AdvanceResult{}, err
+	}
+	defer tx.Rollback()
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, quarantine := range quarantines {
+		quarantine.Diagnostics = sanitizeDiagnostic(quarantine.Diagnostics)
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO watermark_quarantines(
+				source_system, source_account, source_stream_id,
+				source_message_id, source_identity, validation_details, diagnostics, created_at
+			)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(source_system, source_account, source_stream_id, source_message_id) DO UPDATE SET
+				source_identity = excluded.source_identity,
+				validation_details = excluded.validation_details,
+				diagnostics = excluded.diagnostics
+		`, attempt.Stream.SourceSystem, attempt.Stream.SourceAccount, attempt.Stream.SourceStreamID,
+			quarantine.SourceMessageID, quarantine.SourceIdentity, quarantine.ValidationDetails, quarantine.Diagnostics, now); err != nil {
+			return AdvanceResult{}, err
+		}
+	}
+	if s.consumeAtomicWriteFailure(attempt.Stream) {
+		return AdvanceResult{}, errInjectedAtomicWriteFailure
+	}
+
+	payload, err := json.Marshal(attempt.ProposedCursor)
+	if err != nil {
+		return AdvanceResult{}, recoverableLocalState("marshal cursor: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO watermark_cursors(source_system, source_account, source_stream_id, cursor_json, updated_at)
+		VALUES(?, ?, ?, ?, ?)
+		ON CONFLICT(source_system, source_account, source_stream_id) DO UPDATE SET
+			cursor_json = excluded.cursor_json,
+			updated_at = excluded.updated_at
+	`, attempt.Stream.SourceSystem, attempt.Stream.SourceAccount, attempt.Stream.SourceStreamID, string(payload), now); err != nil {
+		return AdvanceResult{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return AdvanceResult{}, err
+	}
+	return AdvanceResult{Advanced: true, Cursor: cloneCursorEnvelope(attempt.ProposedCursor)}, nil
 }
 
 // AdvanceCompareAndSwap advances a stream only when expected still matches the
@@ -166,7 +255,58 @@ func (s *SQLiteStore) LoadStreamStatus(ctx context.Context, stream SourceStream)
 	if err := ctx.Err(); err != nil {
 		return StreamStatus{}, err
 	}
-	return StreamStatus{}, ErrNotImplemented
+	if err := validateStream(stream); err != nil {
+		return StreamStatus{}, err
+	}
+	db, err := s.open(ctx)
+	if err != nil {
+		return StreamStatus{}, err
+	}
+	defer db.Close()
+
+	status := StreamStatus{}
+	var payload string
+	err = db.QueryRowContext(ctx, `
+		SELECT cursor_json
+		FROM watermark_cursors
+		WHERE source_system = ? AND source_account = ? AND source_stream_id = ?
+	`, stream.SourceSystem, stream.SourceAccount, stream.SourceStreamID).Scan(&payload)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return StreamStatus{}, err
+	}
+	if err == nil {
+		cursor, err := decodeCursor(payload)
+		if err != nil {
+			return StreamStatus{}, err
+		}
+		if err := validateCursorForStream(stream, cursor); err != nil {
+			return StreamStatus{}, err
+		}
+		status.Cursor = &cursor
+	}
+
+	rows, err := db.QueryContext(ctx, `
+		SELECT source_message_id, source_identity, validation_details, diagnostics
+		FROM watermark_quarantines
+		WHERE source_system = ? AND source_account = ? AND source_stream_id = ?
+		ORDER BY created_at, source_message_id
+	`, stream.SourceSystem, stream.SourceAccount, stream.SourceStreamID)
+	if err != nil {
+		return StreamStatus{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var quarantine QuarantineRecord
+		if err := rows.Scan(&quarantine.SourceMessageID, &quarantine.SourceIdentity, &quarantine.ValidationDetails, &quarantine.Diagnostics); err != nil {
+			return StreamStatus{}, err
+		}
+		status.Quarantines = append(status.Quarantines, quarantine)
+		status.Diagnostics = append(status.Diagnostics, quarantine.Diagnostics)
+	}
+	if err := rows.Err(); err != nil {
+		return StreamStatus{}, err
+	}
+	return status, nil
 }
 
 // TryAcquireStreamLock attempts to reserve one stream before scanning or
@@ -210,7 +350,16 @@ func (s *SQLiteStore) InjectAtomicWriteFailure(ctx context.Context, stream Sourc
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return ErrNotImplemented
+	if err := validateStream(stream); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failNextAtomicWrite == nil {
+		s.failNextAtomicWrite = map[string]bool{}
+	}
+	s.failNextAtomicWrite[streamStorageKey(stream)] = true
+	return nil
 }
 
 // DataDirectory returns the app data directory used for durable watermark
@@ -249,6 +398,17 @@ func ensureSchema(ctx context.Context, db *sql.DB) error {
 			cursor_json TEXT NOT NULL,
 			updated_at TEXT NOT NULL,
 			PRIMARY KEY(source_system, source_account, source_stream_id)
+		);
+		CREATE TABLE IF NOT EXISTS watermark_quarantines (
+			source_system TEXT NOT NULL,
+			source_account TEXT NOT NULL,
+			source_stream_id TEXT NOT NULL,
+			source_message_id TEXT NOT NULL,
+			source_identity TEXT NOT NULL,
+			validation_details TEXT NOT NULL,
+			diagnostics TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			PRIMARY KEY(source_system, source_account, source_stream_id, source_message_id)
 		)
 	`)
 	return err
@@ -314,6 +474,95 @@ func decodeCursor(payload string) (CursorEnvelope, error) {
 		cursor.Values = map[string]string{}
 	}
 	return cursor, nil
+}
+
+func (s *SQLiteStore) currentCursorOrExpected(ctx context.Context, stream SourceStream, expected CursorEnvelope) (CursorEnvelope, error) {
+	cursor, err := s.LoadCursor(ctx, stream)
+	if errors.Is(err, sql.ErrNoRows) {
+		return cloneCursorEnvelope(expected), nil
+	}
+	if err != nil {
+		return CursorEnvelope{}, err
+	}
+	return cursor, nil
+}
+
+func (s *SQLiteStore) consumeAtomicWriteFailure(stream SourceStream) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.failNextAtomicWrite[streamStorageKey(stream)] {
+		return false
+	}
+	delete(s.failNextAtomicWrite, streamStorageKey(stream))
+	return true
+}
+
+func quarantinesForBatch(results []ItemResult, records []QuarantineRecord) ([]QuarantineRecord, bool, error) {
+	recordsByMessageID := map[string]QuarantineRecord{}
+	for _, record := range records {
+		recordsByMessageID[record.SourceMessageID] = record
+	}
+
+	var quarantines []QuarantineRecord
+	for _, result := range results {
+		switch result.Result {
+		case ItemResultCreated, ItemResultDuplicate:
+			continue
+		case ItemResultInvalid:
+			quarantine, ok := recordsByMessageID[result.SourceMessageID]
+			if !ok {
+				return nil, false, recoverableLocalState("invalid item %q is missing quarantine record", result.SourceMessageID)
+			}
+			if err := validateQuarantineRecord(result.SourceMessageID, quarantine); err != nil {
+				return nil, false, err
+			}
+			quarantines = append(quarantines, quarantine)
+		case ItemResultError, ItemResultUnknown:
+			return nil, true, nil
+		default:
+			return nil, true, nil
+		}
+	}
+	return quarantines, false, nil
+}
+
+func validateQuarantineRecord(sourceMessageID string, record QuarantineRecord) error {
+	if record.SourceMessageID != sourceMessageID {
+		return recoverableLocalState("quarantine source_message_id %q does not match invalid item %q", record.SourceMessageID, sourceMessageID)
+	}
+	if record.SourceMessageID == "" {
+		return recoverableLocalState("quarantine source_message_id is required")
+	}
+	if record.SourceIdentity == "" {
+		return recoverableLocalState("quarantine source_identity is required")
+	}
+	if record.ValidationDetails == "" {
+		return recoverableLocalState("quarantine validation_details are required")
+	}
+	if record.Diagnostics == "" {
+		return recoverableLocalState("quarantine diagnostics are required")
+	}
+	return nil
+}
+
+func streamStorageKey(stream SourceStream) string {
+	return stream.SourceSystem + "\x00" + stream.SourceAccount + "\x00" + stream.SourceStreamID
+}
+
+func sanitizeDiagnostic(diagnostic string) string {
+	redacted := diagnostic
+	for _, pattern := range diagnosticRedactionPatterns {
+		redacted = pattern.ReplaceAllString(redacted, "[redacted]")
+	}
+	return redacted
+}
+
+var diagnosticRedactionPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)bearer\s+[a-z0-9._~+/=-]+`),
+	regexp.MustCompile(`(?i)raw-device-token[=:\s-]*[^\s,;]*`),
+	regexp.MustCompile(`(?i)PAIR-[a-z0-9-]+`),
+	regexp.MustCompile(`(?i)secret-pairing-code[=:\s-]*[^\s,;]*`),
+	regexp.MustCompile(`(?is)message body:\s*.*`),
 }
 
 func cloneCursorEnvelope(cursor CursorEnvelope) CursorEnvelope {

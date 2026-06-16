@@ -33,6 +33,19 @@
   - partial: AC-15 cursor durability via component reopen test; AC-17 recoverable validation errors
   - deviations: none
   - soft_flags: none
+- Phase 2 - Batch Advancement And Quarantine Transaction
+  - status: COMPLETE
+  - tests_added:
+    - `client/internal/watermark/store_test.go`
+  - acceptance_switched_on: AC-6, AC-7, AC-8; AC-9 duplicate replay partial
+  - suite_result:
+    - `go test ./client/internal/watermark`: passing
+    - `LOCAL_WATERMARK_STORE_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC[1-9]($|[^0-9])'`: passing
+    - `go test ./client/...`: passing with Local Watermark Store acceptance tests skipped by default
+  - acs_closed: AC-6, AC-7, AC-8
+  - partial: AC-9 duplicate advancement; AC-16 cursor/quarantine atomicity via component rollback tests; AC-17 quarantine diagnostics sanitization
+  - deviations: implemented only the minimal cursor/quarantine portion of `LoadStreamStatus` needed for AC-8 visibility; metadata status remains Phase 3
+  - soft_flags: 1 boundary interpretation recorded below
 
 ## Soft flags
 - type: process-deviation
@@ -45,5 +58,10 @@
   what: Continued on `local-watermark-store` instead of creating `feature/local-watermark-store`.
   why: The existing branch is dedicated to this feature and Git could not create the requested `feature/*` ref namespace in this checkout.
   check: Confirm branch naming is acceptable before merge.
+- type: interpretation
+  phase: Phase 2 - Batch Advancement And Quarantine Transaction
+  what: Implemented minimal `LoadStreamStatus` cursor and quarantine loading so AC-8 can observe persisted quarantines.
+  why: The Phase 2 boundary note explicitly allows this for AC-8 while deferring full metadata/diagnostic repository semantics to Phase 3.
+  check: Ensure Phase 3 extends `LoadStreamStatus` metadata and diagnostics without replacing the Phase 2 cursor/quarantine behavior.
 
 ## Hard ejects

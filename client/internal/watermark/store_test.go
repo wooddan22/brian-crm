@@ -3,6 +3,7 @@ package watermark
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -185,6 +186,299 @@ func TestCursorPersistsAfterStoreRestart(t *testing.T) {
 	assertTestCursorEqual(t, got, cursor)
 }
 
+func TestAdvanceAfterBatchAdvancesForCreatedAndDuplicateResults(t *testing.T) {
+	ctx := context.Background()
+	stream := SourceStream{SourceSystem: "apple_mail", SourceAccount: "work@example.test", SourceStreamID: "mailbox:inbox"}
+
+	tests := []struct {
+		name    string
+		results []ItemResult
+	}{
+		{
+			name:    "created only",
+			results: []ItemResult{{SourceMessageID: "m101", Result: ItemResultCreated}, {SourceMessageID: "m102", Result: ItemResultCreated}},
+		},
+		{
+			name:    "created and duplicate",
+			results: []ItemResult{{SourceMessageID: "m101", Result: ItemResultCreated}, {SourceMessageID: "m102", Result: ItemResultDuplicate}},
+		},
+		{
+			name:    "duplicate only replay",
+			results: []ItemResult{{SourceMessageID: "m101", Result: ItemResultDuplicate}, {SourceMessageID: "m102", Result: ItemResultDuplicate}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := NewSQLiteStore(t.TempDir())
+			previous := testMailCursor("mailbox:inbox", "100", "2026-06-01T10:00:00Z", "m100")
+			proposed := testMailCursor("mailbox:inbox", "110", "2026-06-01T10:05:00Z", "m110")
+			if err := store.SaveCursor(ctx, stream, previous); err != nil {
+				t.Fatalf("SaveCursor() error = %v", err)
+			}
+
+			result, err := store.AdvanceAfterBatch(ctx, BatchAdvance{
+				Stream:         stream,
+				ExpectedCursor: previous,
+				ProposedCursor: proposed,
+				ItemResults:    tt.results,
+			})
+			if err != nil {
+				t.Fatalf("AdvanceAfterBatch() error = %v", err)
+			}
+			if !result.Advanced {
+				t.Fatalf("Advanced = false, want true")
+			}
+			assertTestCursorEqual(t, result.Cursor, proposed)
+			got, err := store.LoadCursor(ctx, stream)
+			if err != nil {
+				t.Fatalf("LoadCursor() error = %v", err)
+			}
+			assertTestCursorEqual(t, got, proposed)
+		})
+	}
+}
+
+func TestAdvanceAfterBatchUnsafeOutcomesPreservePreviousCursor(t *testing.T) {
+	ctx := context.Background()
+	stream := SourceStream{SourceSystem: "apple_mail", SourceAccount: "work@example.test", SourceStreamID: "mailbox:inbox"}
+
+	tests := []struct {
+		name    string
+		attempt BatchAdvance
+	}{
+		{name: "item error", attempt: BatchAdvance{ItemResults: []ItemResult{{SourceMessageID: "m101", Result: ItemResultCreated}, {SourceMessageID: "m102", Result: ItemResultError}}}},
+		{name: "request failure", attempt: BatchAdvance{RequestErr: errors.New("request failed")}},
+		{name: "timeout", attempt: BatchAdvance{TimedOut: true}},
+		{name: "unknown result", attempt: BatchAdvance{ItemResults: []ItemResult{{SourceMessageID: "m101", Result: ItemResultUnknown}}}},
+		{name: "unrecognized result", attempt: BatchAdvance{ItemResults: []ItemResult{{SourceMessageID: "m101", Result: ItemResultStatus("rate_limited")}}}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := NewSQLiteStore(t.TempDir())
+			previous := testMailCursor("mailbox:inbox", "100", "2026-06-01T10:00:00Z", "m100")
+			proposed := testMailCursor("mailbox:inbox", "110", "2026-06-01T10:05:00Z", "m110")
+			if err := store.SaveCursor(ctx, stream, previous); err != nil {
+				t.Fatalf("SaveCursor() error = %v", err)
+			}
+			tt.attempt.Stream = stream
+			tt.attempt.ExpectedCursor = previous
+			tt.attempt.ProposedCursor = proposed
+
+			result, err := store.AdvanceAfterBatch(ctx, tt.attempt)
+			if err != nil {
+				t.Fatalf("AdvanceAfterBatch() error = %v, want nil no-op for unsafe cloud outcome", err)
+			}
+			if result.Advanced {
+				t.Fatalf("Advanced = true, want false")
+			}
+			assertTestCursorEqual(t, result.Cursor, previous)
+			got, err := store.LoadCursor(ctx, stream)
+			if err != nil {
+				t.Fatalf("LoadCursor() error = %v", err)
+			}
+			assertTestCursorEqual(t, got, previous)
+		})
+	}
+}
+
+func TestAdvanceAfterBatchInvalidRequiresMatchingCompleteQuarantine(t *testing.T) {
+	ctx := context.Background()
+	stream := SourceStream{SourceSystem: "apple_mail", SourceAccount: "work@example.test", SourceStreamID: "mailbox:inbox"}
+
+	tests := []struct {
+		name       string
+		quarantine []QuarantineRecord
+		wantErr    bool
+	}{
+		{
+			name: "matching complete quarantine",
+			quarantine: []QuarantineRecord{{
+				SourceMessageID:   "m111",
+				SourceIdentity:    "apple_mail:work@example.test:mailbox:inbox:m111",
+				ValidationDetails: "missing recipient",
+				Diagnostics:       "rowid=111 reason=missing_recipient",
+			}},
+		},
+		{name: "missing quarantine", wantErr: true},
+		{
+			name:       "wrong quarantine message",
+			quarantine: []QuarantineRecord{{SourceMessageID: "m999", SourceIdentity: "m999", ValidationDetails: "invalid", Diagnostics: "sanitized"}},
+			wantErr:    true,
+		},
+		{
+			name:       "incomplete quarantine",
+			quarantine: []QuarantineRecord{{SourceMessageID: "m111", SourceIdentity: "m111", ValidationDetails: "invalid"}},
+			wantErr:    true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := NewSQLiteStore(t.TempDir())
+			previous := testMailCursor("mailbox:inbox", "100", "2026-06-01T10:00:00Z", "m100")
+			proposed := testMailCursor("mailbox:inbox", "111", "2026-06-01T10:06:00Z", "m111")
+			if err := store.SaveCursor(ctx, stream, previous); err != nil {
+				t.Fatalf("SaveCursor() error = %v", err)
+			}
+
+			result, err := store.AdvanceAfterBatch(ctx, BatchAdvance{
+				Stream:         stream,
+				ExpectedCursor: previous,
+				ProposedCursor: proposed,
+				ItemResults:    []ItemResult{{SourceMessageID: "m111", Result: ItemResultInvalid}},
+				Quarantines:    tt.quarantine,
+			})
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("AdvanceAfterBatch() error = nil, want error")
+				}
+				if result.Advanced {
+					t.Fatalf("Advanced = true, want false")
+				}
+				got, loadErr := store.LoadCursor(ctx, stream)
+				if loadErr != nil {
+					t.Fatalf("LoadCursor() error = %v", loadErr)
+				}
+				assertTestCursorEqual(t, got, previous)
+				return
+			}
+			if err != nil {
+				t.Fatalf("AdvanceAfterBatch() error = %v", err)
+			}
+			if !result.Advanced {
+				t.Fatalf("Advanced = false, want true")
+			}
+			assertTestCursorEqual(t, result.Cursor, proposed)
+			status, err := store.LoadStreamStatus(ctx, stream)
+			if err != nil {
+				t.Fatalf("LoadStreamStatus() error = %v", err)
+			}
+			if len(status.Quarantines) != 1 {
+				t.Fatalf("quarantines = %#v, want one", status.Quarantines)
+			}
+		})
+	}
+}
+
+func TestAdvanceAfterBatchSanitizesAndPersistsQuarantineDiagnostics(t *testing.T) {
+	ctx := context.Background()
+	store := NewSQLiteStore(t.TempDir())
+	stream := SourceStream{SourceSystem: "apple_mail", SourceAccount: "work@example.test", SourceStreamID: "mailbox:inbox"}
+	previous := testMailCursor("mailbox:inbox", "100", "2026-06-01T10:00:00Z", "m100")
+	proposed := testMailCursor("mailbox:inbox", "111", "2026-06-01T10:06:00Z", "m111")
+	if err := store.SaveCursor(ctx, stream, previous); err != nil {
+		t.Fatalf("SaveCursor() error = %v", err)
+	}
+
+	_, err := store.AdvanceAfterBatch(ctx, BatchAdvance{
+		Stream:         stream,
+		ExpectedCursor: previous,
+		ProposedCursor: proposed,
+		ItemResults:    []ItemResult{{SourceMessageID: "m111", Result: ItemResultInvalid}},
+		Quarantines: []QuarantineRecord{{
+			SourceMessageID:   "m111",
+			SourceIdentity:    "apple_mail:work@example.test:mailbox:inbox:m111",
+			ValidationDetails: "missing recipient",
+			Diagnostics:       "message body: hello raw-device-token bearer abc.def PAIR-123456 secret-pairing-code",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("AdvanceAfterBatch() error = %v", err)
+	}
+
+	status, err := store.LoadStreamStatus(ctx, stream)
+	if err != nil {
+		t.Fatalf("LoadStreamStatus() error = %v", err)
+	}
+	if len(status.Quarantines) != 1 {
+		t.Fatalf("quarantines = %#v, want one", status.Quarantines)
+	}
+	for _, surface := range append(status.Diagnostics, status.Quarantines[0].Diagnostics) {
+		assertNoForbiddenTestDiagnostics(t, surface)
+		if !strings.Contains(surface, "[redacted]") {
+			t.Fatalf("diagnostic %q does not contain redaction marker", surface)
+		}
+	}
+}
+
+func TestAdvanceAfterBatchRollsBackCursorAndQuarantineOnPersistenceFailure(t *testing.T) {
+	ctx := context.Background()
+	store := NewSQLiteStore(t.TempDir())
+	stream := SourceStream{SourceSystem: "apple_mail", SourceAccount: "work@example.test", SourceStreamID: "mailbox:inbox"}
+	previous := testMailCursor("mailbox:inbox", "100", "2026-06-01T10:00:00Z", "m100")
+	proposed := testMailCursor("mailbox:inbox", "111", "2026-06-01T10:06:00Z", "m111")
+	if err := store.SaveCursor(ctx, stream, previous); err != nil {
+		t.Fatalf("SaveCursor() error = %v", err)
+	}
+	if err := store.InjectAtomicWriteFailure(ctx, stream); err != nil {
+		t.Fatalf("InjectAtomicWriteFailure() error = %v", err)
+	}
+
+	_, err := store.AdvanceAfterBatch(ctx, BatchAdvance{
+		Stream:         stream,
+		ExpectedCursor: previous,
+		ProposedCursor: proposed,
+		ItemResults:    []ItemResult{{SourceMessageID: "m111", Result: ItemResultInvalid}},
+		Quarantines: []QuarantineRecord{{
+			SourceMessageID:   "m111",
+			SourceIdentity:    "apple_mail:work@example.test:mailbox:inbox:m111",
+			ValidationDetails: "missing recipient",
+			Diagnostics:       "rowid=111 reason=missing_recipient",
+		}},
+	})
+	if err == nil {
+		t.Fatalf("AdvanceAfterBatch() error = nil, want injected failure")
+	}
+	got, err := store.LoadCursor(ctx, stream)
+	if err != nil {
+		t.Fatalf("LoadCursor() error = %v", err)
+	}
+	assertTestCursorEqual(t, got, previous)
+	status, err := store.LoadStreamStatus(ctx, stream)
+	if err != nil {
+		t.Fatalf("LoadStreamStatus() error = %v", err)
+	}
+	if len(status.Quarantines) != 0 {
+		t.Fatalf("quarantines = %#v, want none after rollback", status.Quarantines)
+	}
+}
+
+func TestAdvanceAfterBatchDuplicateReplayAdvancesFromDurablePreviousCursor(t *testing.T) {
+	ctx := context.Background()
+	appDataDir := t.TempDir()
+	stream := SourceStream{SourceSystem: "apple_mail", SourceAccount: "work@example.test", SourceStreamID: "mailbox:inbox"}
+	previous := testMailCursor("mailbox:inbox", "100", "2026-06-01T10:00:00Z", "m100")
+	proposed := testMailCursor("mailbox:inbox", "110", "2026-06-01T10:05:00Z", "m110")
+	store := NewSQLiteStore(appDataDir)
+	if err := store.SaveCursor(ctx, stream, previous); err != nil {
+		t.Fatalf("SaveCursor() error = %v", err)
+	}
+	restarted, err := store.Restart(ctx)
+	if err != nil {
+		t.Fatalf("Restart() error = %v", err)
+	}
+
+	result, err := restarted.AdvanceAfterBatch(ctx, BatchAdvance{
+		Stream:         stream,
+		ExpectedCursor: previous,
+		ProposedCursor: proposed,
+		ItemResults:    []ItemResult{{SourceMessageID: "m101", Result: ItemResultDuplicate}, {SourceMessageID: "m110", Result: ItemResultDuplicate}},
+	})
+	if err != nil {
+		t.Fatalf("AdvanceAfterBatch() error = %v", err)
+	}
+	if !result.Advanced {
+		t.Fatalf("Advanced = false, want true")
+	}
+	got, err := restarted.LoadCursor(ctx, stream)
+	if err != nil {
+		t.Fatalf("LoadCursor() error = %v", err)
+	}
+	assertTestCursorEqual(t, got, proposed)
+}
+
 func testMailCursor(mailboxID, highestRowID, lastTimestamp, tieBreakerMessageID string) CursorEnvelope {
 	return CursorEnvelope{
 		Version:      1,
@@ -195,6 +489,15 @@ func testMailCursor(mailboxID, highestRowID, lastTimestamp, tieBreakerMessageID 
 			"last_source_timestamp":  lastTimestamp,
 			"tie_breaker_message_id": tieBreakerMessageID,
 		},
+	}
+}
+
+func assertNoForbiddenTestDiagnostics(t *testing.T, surface string) {
+	t.Helper()
+	for _, forbidden := range []string{"raw-device-token", "bearer ", "PAIR-", "message body:", "secret-pairing-code"} {
+		if strings.Contains(strings.ToLower(surface), strings.ToLower(forbidden)) {
+			t.Fatalf("diagnostic surface leaked %q: %q", forbidden, surface)
+		}
 	}
 }
 
