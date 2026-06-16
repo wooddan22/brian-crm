@@ -85,6 +85,22 @@
   - reinforced: AC-2 full source-stream scoping for reset and purge
   - deviations: none
   - soft_flags: none
+- Phase 6 - Restart Durability And Acceptance Harness Integration
+  - status: COMPLETE
+  - tests_added:
+    - `client/internal/watermark/store_test.go`
+      - `TestRestartReopensSameDataDirectoryAndPreservesFullStreamStatus`
+      - `TestDuplicateReplayAfterRestartAdvancesAndSurvivesSecondReopen`
+      - `TestDiagnosticsRemainRedactedAfterRestartAcrossStatusSurfaces`
+  - acceptance_switched_on: AC-9, AC-15, AC-17; all Local Watermark Store ACs final enabled
+  - suite_result:
+    - `go test ./client/internal/watermark`: passing
+    - `LOCAL_WATERMARK_STORE_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC'`: passing
+    - `go test ./client/...`: passing with Local Watermark Store acceptance tests skipped by default
+  - acs_closed: AC-9, AC-15, AC-17
+  - final_confirmation: AC-1 through AC-16
+  - deviations: none
+  - soft_flags: none
 
 ## Soft flags
 - type: process-deviation

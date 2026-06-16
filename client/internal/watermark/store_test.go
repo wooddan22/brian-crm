@@ -719,6 +719,147 @@ func TestStreamStatusMetadataAndQuarantinePersistAfterStoreRestart(t *testing.T)
 	assertTestMetadataEqual(t, status.Metadata, wantMetadata)
 }
 
+func TestRestartReopensSameDataDirectoryAndPreservesFullStreamStatus(t *testing.T) {
+	ctx := context.Background()
+	appDataDir := t.TempDir()
+	store := NewSQLiteStore(appDataDir)
+	stream := SourceStream{SourceSystem: "apple_mail", SourceAccount: "work@example.test", SourceStreamID: "mailbox:inbox"}
+	previous := testMailCursor("mailbox:inbox", "100", "2026-06-01T10:00:00Z", "m100")
+	proposed := testMailCursor("mailbox:inbox", "111", "2026-06-01T10:06:00Z", "m111")
+	metadata := testRunMetadata("cloud validation failed bearer abc.def raw-device-token=abc")
+	if err := store.SaveCursor(ctx, stream, previous); err != nil {
+		t.Fatalf("SaveCursor() error = %v", err)
+	}
+	_, err := store.AdvanceAfterBatch(ctx, BatchAdvance{
+		Stream:         stream,
+		ExpectedCursor: previous,
+		ProposedCursor: proposed,
+		ItemResults:    []ItemResult{{SourceMessageID: "m111", Result: ItemResultInvalid}},
+		Quarantines: []QuarantineRecord{{
+			SourceMessageID:   "m111",
+			SourceIdentity:    "apple_mail:work@example.test:mailbox:inbox:m111",
+			ValidationDetails: "missing recipient",
+			Diagnostics:       "rowid=111 bearer abc.def raw-device-token=token",
+		}},
+		Metadata: metadata,
+	})
+	if err != nil {
+		t.Fatalf("AdvanceAfterBatch() error = %v", err)
+	}
+	before, err := store.LoadStreamStatus(ctx, stream)
+	if err != nil {
+		t.Fatalf("LoadStreamStatus() before restart error = %v", err)
+	}
+
+	restarted, err := store.Restart(ctx)
+	if err != nil {
+		t.Fatalf("Restart() error = %v", err)
+	}
+	if restarted.DataDirectory() != appDataDir {
+		t.Fatalf("Restart().DataDirectory() = %q, want %q", restarted.DataDirectory(), appDataDir)
+	}
+	after, err := restarted.LoadStreamStatus(ctx, stream)
+	if err != nil {
+		t.Fatalf("LoadStreamStatus() after restart error = %v", err)
+	}
+	if after.Cursor == nil {
+		t.Fatalf("cursor after restart = nil, want persisted cursor")
+	}
+	assertTestCursorEqual(t, *after.Cursor, *before.Cursor)
+	assertTestQuarantinesEqual(t, after.Quarantines, before.Quarantines)
+	assertTestMetadataEqual(t, after.Metadata, before.Metadata)
+	assertTestDiagnosticsEqual(t, after.Diagnostics, before.Diagnostics)
+	for _, surface := range append(after.Diagnostics, after.Metadata.LastError) {
+		assertNoForbiddenTestDiagnostics(t, surface)
+	}
+}
+
+func TestDuplicateReplayAfterRestartAdvancesAndSurvivesSecondReopen(t *testing.T) {
+	ctx := context.Background()
+	appDataDir := t.TempDir()
+	store := NewSQLiteStore(appDataDir)
+	stream := SourceStream{SourceSystem: "apple_mail", SourceAccount: "work@example.test", SourceStreamID: "mailbox:inbox"}
+	previous := testMailCursor("mailbox:inbox", "100", "2026-06-01T10:00:00Z", "m100")
+	proposed := testMailCursor("mailbox:inbox", "110", "2026-06-01T10:05:00Z", "m110")
+	if err := store.SaveCursor(ctx, stream, previous); err != nil {
+		t.Fatalf("SaveCursor() error = %v", err)
+	}
+	restarted, err := store.Restart(ctx)
+	if err != nil {
+		t.Fatalf("Restart() error = %v", err)
+	}
+
+	result, err := restarted.AdvanceAfterBatch(ctx, BatchAdvance{
+		Stream:         stream,
+		ExpectedCursor: previous,
+		ProposedCursor: proposed,
+		ItemResults:    []ItemResult{{SourceMessageID: "m101", Result: ItemResultDuplicate}, {SourceMessageID: "m110", Result: ItemResultDuplicate}},
+	})
+	if err != nil {
+		t.Fatalf("AdvanceAfterBatch() duplicate replay error = %v", err)
+	}
+	if !result.Advanced {
+		t.Fatalf("Advanced = false, want duplicate replay to advance")
+	}
+	reopenedAgain, err := restarted.Restart(ctx)
+	if err != nil {
+		t.Fatalf("second Restart() error = %v", err)
+	}
+	got, err := reopenedAgain.LoadCursor(ctx, stream)
+	if err != nil {
+		t.Fatalf("LoadCursor() after second restart error = %v", err)
+	}
+	assertTestCursorEqual(t, got, proposed)
+}
+
+func TestDiagnosticsRemainRedactedAfterRestartAcrossStatusSurfaces(t *testing.T) {
+	ctx := context.Background()
+	store := NewSQLiteStore(t.TempDir())
+	stream := SourceStream{SourceSystem: "apple_mail", SourceAccount: "work@example.test", SourceStreamID: "mailbox:inbox"}
+	previous := testMailCursor("mailbox:inbox", "100", "2026-06-01T10:00:00Z", "m100")
+	proposed := testMailCursor("mailbox:inbox", "111", "2026-06-01T10:06:00Z", "m111")
+	metadata := testRunMetadata("message body: private payload bearer abc.def PAIR-123456 secret-pairing-code=999")
+	if err := store.SaveCursor(ctx, stream, previous); err != nil {
+		t.Fatalf("SaveCursor() error = %v", err)
+	}
+	_, err := store.AdvanceAfterBatch(ctx, BatchAdvance{
+		Stream:         stream,
+		ExpectedCursor: previous,
+		ProposedCursor: proposed,
+		ItemResults:    []ItemResult{{SourceMessageID: "m111", Result: ItemResultInvalid}},
+		Quarantines: []QuarantineRecord{{
+			SourceMessageID:   "m111",
+			SourceIdentity:    "apple_mail:work@example.test:mailbox:inbox:m111",
+			ValidationDetails: "missing recipient",
+			Diagnostics:       "message body: private body raw-device-token=token bearer abc.def PAIR-123456",
+		}},
+		Metadata: metadata,
+	})
+	if err != nil {
+		t.Fatalf("AdvanceAfterBatch() error = %v", err)
+	}
+
+	restarted, err := store.Restart(ctx)
+	if err != nil {
+		t.Fatalf("Restart() error = %v", err)
+	}
+	status, err := restarted.LoadStreamStatus(ctx, stream)
+	if err != nil {
+		t.Fatalf("LoadStreamStatus() after restart error = %v", err)
+	}
+	if len(status.Quarantines) != 1 {
+		t.Fatalf("quarantines after restart = %#v, want one", status.Quarantines)
+	}
+	surfaces := append([]string{}, status.Diagnostics...)
+	surfaces = append(surfaces, status.Quarantines[0].Diagnostics, status.Metadata.LastError)
+	for _, surface := range surfaces {
+		assertNoForbiddenTestDiagnostics(t, surface)
+		if !strings.Contains(surface, "[redacted]") {
+			t.Fatalf("diagnostic %q does not contain redaction marker", surface)
+		}
+	}
+}
+
 func TestAdvanceCompareAndSwapWritesProposedWhenExpectedMatchesCurrent(t *testing.T) {
 	ctx := context.Background()
 	store := NewSQLiteStore(t.TempDir())
@@ -1030,6 +1171,18 @@ func assertTestQuarantinesEqual(t *testing.T, got, want []QuarantineRecord) {
 	for i := range want {
 		if got[i] != want[i] {
 			t.Fatalf("quarantine[%d] = %#v, want %#v", i, got[i], want[i])
+		}
+	}
+}
+
+func assertTestDiagnosticsEqual(t *testing.T, got, want []string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("diagnostics = %#v, want %#v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("diagnostic[%d] = %q, want %q", i, got[i], want[i])
 		}
 	}
 }
