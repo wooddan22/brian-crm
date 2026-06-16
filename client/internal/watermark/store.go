@@ -209,10 +209,6 @@ func (s *SQLiteStore) AdvanceAfterBatch(ctx context.Context, attempt BatchAdvanc
 			return AdvanceResult{}, err
 		}
 	}
-	if s.consumeAtomicWriteFailure(attempt.Stream) {
-		return AdvanceResult{}, errInjectedAtomicWriteFailure
-	}
-
 	payload, err := json.Marshal(attempt.ProposedCursor)
 	if err != nil {
 		return AdvanceResult{}, recoverableLocalState("marshal cursor: %v", err)
@@ -225,6 +221,14 @@ func (s *SQLiteStore) AdvanceAfterBatch(ctx context.Context, attempt BatchAdvanc
 			updated_at = excluded.updated_at
 	`, attempt.Stream.SourceSystem, attempt.Stream.SourceAccount, attempt.Stream.SourceStreamID, string(payload), now); err != nil {
 		return AdvanceResult{}, err
+	}
+	if s.consumeAtomicWriteFailure(attempt.Stream) {
+		return AdvanceResult{}, errInjectedAtomicWriteFailure
+	}
+	if !attempt.Metadata.IsZero() {
+		if err := writeRunMetadata(ctx, tx, attempt.Stream, attempt.Metadata, now); err != nil {
+			return AdvanceResult{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return AdvanceResult{}, err
@@ -246,7 +250,16 @@ func (s *SQLiteStore) RecordRunMetadata(ctx context.Context, stream SourceStream
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return ErrNotImplemented
+	if err := validateStream(stream); err != nil {
+		return err
+	}
+	db, err := s.open(ctx)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	return writeRunMetadata(ctx, db, stream, metadata, time.Now().UTC().Format(time.RFC3339Nano))
 }
 
 // LoadStreamStatus returns cursor, quarantine, metadata, and sanitized
@@ -305,6 +318,16 @@ func (s *SQLiteStore) LoadStreamStatus(ctx context.Context, stream SourceStream)
 	}
 	if err := rows.Err(); err != nil {
 		return StreamStatus{}, err
+	}
+	metadata, found, err := loadRunMetadata(ctx, db, stream)
+	if err != nil {
+		return StreamStatus{}, err
+	}
+	if found {
+		status.Metadata = metadata
+		if metadata.LastError != "" {
+			status.Diagnostics = append(status.Diagnostics, metadata.LastError)
+		}
 	}
 	return status, nil
 }
@@ -409,6 +432,22 @@ func ensureSchema(ctx context.Context, db *sql.DB) error {
 			diagnostics TEXT NOT NULL,
 			created_at TEXT NOT NULL,
 			PRIMARY KEY(source_system, source_account, source_stream_id, source_message_id)
+		);
+		CREATE TABLE IF NOT EXISTS watermark_run_metadata (
+			source_system TEXT NOT NULL,
+			source_account TEXT NOT NULL,
+			source_stream_id TEXT NOT NULL,
+			last_started_at TEXT NOT NULL,
+			last_finished_at TEXT NOT NULL,
+			last_successful_at TEXT NOT NULL,
+			created_count INTEGER NOT NULL,
+			duplicate_count INTEGER NOT NULL,
+			invalid_count INTEGER NOT NULL,
+			quarantined_count INTEGER NOT NULL,
+			error_count INTEGER NOT NULL,
+			last_error TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY(source_system, source_account, source_stream_id)
 		)
 	`)
 	return err
@@ -543,6 +582,95 @@ func validateQuarantineRecord(sourceMessageID string, record QuarantineRecord) e
 		return recoverableLocalState("quarantine diagnostics are required")
 	}
 	return nil
+}
+
+type metadataWriter interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+type metadataReader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func writeRunMetadata(ctx context.Context, writer metadataWriter, stream SourceStream, metadata SyncRunMetadata, updatedAt string) error {
+	metadata.LastError = sanitizeDiagnostic(metadata.LastError)
+	_, err := writer.ExecContext(ctx, `
+		INSERT INTO watermark_run_metadata(
+			source_system, source_account, source_stream_id,
+			last_started_at, last_finished_at, last_successful_at,
+			created_count, duplicate_count, invalid_count, quarantined_count, error_count,
+			last_error, updated_at
+		)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(source_system, source_account, source_stream_id) DO UPDATE SET
+			last_started_at = excluded.last_started_at,
+			last_finished_at = excluded.last_finished_at,
+			last_successful_at = excluded.last_successful_at,
+			created_count = excluded.created_count,
+			duplicate_count = excluded.duplicate_count,
+			invalid_count = excluded.invalid_count,
+			quarantined_count = excluded.quarantined_count,
+			error_count = excluded.error_count,
+			last_error = excluded.last_error,
+			updated_at = excluded.updated_at
+	`, stream.SourceSystem, stream.SourceAccount, stream.SourceStreamID,
+		formatMetadataTime(metadata.LastStartedAt), formatMetadataTime(metadata.LastFinishedAt), formatMetadataTime(metadata.LastSuccessfulAt),
+		metadata.CreatedCount, metadata.DuplicateCount, metadata.InvalidCount, metadata.QuarantinedCount, metadata.ErrorCount,
+		metadata.LastError, updatedAt)
+	return err
+}
+
+func loadRunMetadata(ctx context.Context, reader metadataReader, stream SourceStream) (SyncRunMetadata, bool, error) {
+	var metadata SyncRunMetadata
+	var lastStartedAt, lastFinishedAt, lastSuccessfulAt string
+	err := reader.QueryRowContext(ctx, `
+		SELECT
+			last_started_at, last_finished_at, last_successful_at,
+			created_count, duplicate_count, invalid_count, quarantined_count, error_count,
+			last_error
+		FROM watermark_run_metadata
+		WHERE source_system = ? AND source_account = ? AND source_stream_id = ?
+	`, stream.SourceSystem, stream.SourceAccount, stream.SourceStreamID).Scan(
+		&lastStartedAt, &lastFinishedAt, &lastSuccessfulAt,
+		&metadata.CreatedCount, &metadata.DuplicateCount, &metadata.InvalidCount, &metadata.QuarantinedCount, &metadata.ErrorCount,
+		&metadata.LastError,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SyncRunMetadata{}, false, nil
+	}
+	if err != nil {
+		return SyncRunMetadata{}, false, err
+	}
+	var parseErr error
+	if metadata.LastStartedAt, parseErr = parseMetadataTime("last_started_at", lastStartedAt); parseErr != nil {
+		return SyncRunMetadata{}, false, parseErr
+	}
+	if metadata.LastFinishedAt, parseErr = parseMetadataTime("last_finished_at", lastFinishedAt); parseErr != nil {
+		return SyncRunMetadata{}, false, parseErr
+	}
+	if metadata.LastSuccessfulAt, parseErr = parseMetadataTime("last_successful_at", lastSuccessfulAt); parseErr != nil {
+		return SyncRunMetadata{}, false, parseErr
+	}
+	metadata.LastError = sanitizeDiagnostic(metadata.LastError)
+	return metadata, true, nil
+}
+
+func formatMetadataTime(value time.Time) string {
+	if value.IsZero() {
+		return ""
+	}
+	return value.UTC().Format(time.RFC3339Nano)
+}
+
+func parseMetadataTime(field string, value string) (time.Time, error) {
+	if value == "" {
+		return time.Time{}, nil
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil {
+		return time.Time{}, recoverableLocalState("decode run metadata %s: %v", field, err)
+	}
+	return parsed, nil
 }
 
 func streamStorageKey(stream SourceStream) string {

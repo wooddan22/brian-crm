@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSaveCursorValidationRejectsRecoverableLocalState(t *testing.T) {
@@ -479,6 +480,244 @@ func TestAdvanceAfterBatchDuplicateReplayAdvancesFromDurablePreviousCursor(t *te
 	assertTestCursorEqual(t, got, proposed)
 }
 
+func TestRecordRunMetadataPersistsSeparatelyFromCursorJSON(t *testing.T) {
+	ctx := context.Background()
+	store := NewSQLiteStore(t.TempDir())
+	stream := SourceStream{SourceSystem: "imessage", SourceAccount: "+15551234567", SourceStreamID: "chat:abc"}
+	cursor := testIMessageCursor("chat:abc", "4000", "2026-06-01T12:00:00Z", "guid-4000")
+	metadata := testRunMetadata("cloud failed bearer abc.def raw-device-token=token")
+	if err := store.SaveCursor(ctx, stream, cursor); err != nil {
+		t.Fatalf("SaveCursor() error = %v", err)
+	}
+
+	if err := store.RecordRunMetadata(ctx, stream, metadata); err != nil {
+		t.Fatalf("RecordRunMetadata() error = %v", err)
+	}
+
+	gotCursor, err := store.LoadCursor(ctx, stream)
+	if err != nil {
+		t.Fatalf("LoadCursor() error = %v", err)
+	}
+	assertTestCursorEqual(t, gotCursor, cursor)
+	status, err := store.LoadStreamStatus(ctx, stream)
+	if err != nil {
+		t.Fatalf("LoadStreamStatus() error = %v", err)
+	}
+	wantMetadata := metadata
+	wantMetadata.LastError = "cloud failed [redacted] [redacted]"
+	assertTestMetadataEqual(t, status.Metadata, wantMetadata)
+
+	db, err := store.open(ctx)
+	if err != nil {
+		t.Fatalf("open() error = %v", err)
+	}
+	defer db.Close()
+	var cursorJSON string
+	if err := db.QueryRowContext(ctx, `
+		SELECT cursor_json
+		FROM watermark_cursors
+		WHERE source_system = ? AND source_account = ? AND source_stream_id = ?
+	`, stream.SourceSystem, stream.SourceAccount, stream.SourceStreamID).Scan(&cursorJSON); err != nil {
+		t.Fatalf("query cursor JSON error = %v", err)
+	}
+	for _, forbidden := range []string{"CreatedCount", "LastStartedAt", "cloud failed", "bearer", "raw-device-token"} {
+		if strings.Contains(cursorJSON, forbidden) {
+			t.Fatalf("cursor JSON contains metadata surface %q: %s", forbidden, cursorJSON)
+		}
+	}
+}
+
+func TestLoadStreamStatusReturnsZeroMetadataWhenNoRunMetadataRecorded(t *testing.T) {
+	ctx := context.Background()
+	store := NewSQLiteStore(t.TempDir())
+	stream := SourceStream{SourceSystem: "apple_mail", SourceAccount: "work@example.test", SourceStreamID: "mailbox:inbox"}
+	cursor := testMailCursor("mailbox:inbox", "100", "2026-06-01T10:00:00Z", "m100")
+	if err := store.SaveCursor(ctx, stream, cursor); err != nil {
+		t.Fatalf("SaveCursor() error = %v", err)
+	}
+
+	status, err := store.LoadStreamStatus(ctx, stream)
+	if err != nil {
+		t.Fatalf("LoadStreamStatus() error = %v", err)
+	}
+	if !status.Metadata.IsZero() {
+		t.Fatalf("metadata = %#v, want zero metadata", status.Metadata)
+	}
+	if len(status.Diagnostics) != 0 {
+		t.Fatalf("diagnostics = %#v, want none", status.Diagnostics)
+	}
+
+	if err := store.RecordRunMetadata(ctx, stream, SyncRunMetadata{}); err != nil {
+		t.Fatalf("RecordRunMetadata(zero) error = %v", err)
+	}
+	status, err = store.LoadStreamStatus(ctx, stream)
+	if err != nil {
+		t.Fatalf("LoadStreamStatus() after zero metadata error = %v", err)
+	}
+	if !status.Metadata.IsZero() {
+		t.Fatalf("metadata after zero record = %#v, want zero metadata", status.Metadata)
+	}
+}
+
+func TestRecordRunMetadataPersistsCountsTimestampsAndSanitizedDiagnostics(t *testing.T) {
+	ctx := context.Background()
+	store := NewSQLiteStore(t.TempDir())
+	stream := SourceStream{SourceSystem: "apple_mail", SourceAccount: "work@example.test", SourceStreamID: "mailbox:sent"}
+	metadata := testRunMetadata("message body: secret payload bearer abc.def PAIR-123456 secret-pairing-code=999")
+
+	if err := store.RecordRunMetadata(ctx, stream, metadata); err != nil {
+		t.Fatalf("RecordRunMetadata() error = %v", err)
+	}
+
+	status, err := store.LoadStreamStatus(ctx, stream)
+	if err != nil {
+		t.Fatalf("LoadStreamStatus() error = %v", err)
+	}
+	want := metadata
+	want.LastError = "[redacted]"
+	assertTestMetadataEqual(t, status.Metadata, want)
+	if len(status.Diagnostics) != 1 {
+		t.Fatalf("diagnostics = %#v, want last error diagnostic", status.Diagnostics)
+	}
+	for _, surface := range append(status.Diagnostics, status.Metadata.LastError) {
+		assertNoForbiddenTestDiagnostics(t, surface)
+	}
+}
+
+func TestAdvanceAfterBatchPersistsCursorQuarantineAndMetadataInOneTransaction(t *testing.T) {
+	ctx := context.Background()
+	store := NewSQLiteStore(t.TempDir())
+	stream := SourceStream{SourceSystem: "apple_mail", SourceAccount: "work@example.test", SourceStreamID: "mailbox:inbox"}
+	previous := testMailCursor("mailbox:inbox", "100", "2026-06-01T10:00:00Z", "m100")
+	proposed := testMailCursor("mailbox:inbox", "111", "2026-06-01T10:06:00Z", "m111")
+	metadata := testRunMetadata("cloud validation failed bearer abc.def")
+	if err := store.SaveCursor(ctx, stream, previous); err != nil {
+		t.Fatalf("SaveCursor() error = %v", err)
+	}
+
+	result, err := store.AdvanceAfterBatch(ctx, BatchAdvance{
+		Stream:         stream,
+		ExpectedCursor: previous,
+		ProposedCursor: proposed,
+		ItemResults:    []ItemResult{{SourceMessageID: "m111", Result: ItemResultInvalid}},
+		Quarantines: []QuarantineRecord{{
+			SourceMessageID:   "m111",
+			SourceIdentity:    "apple_mail:work@example.test:mailbox:inbox:m111",
+			ValidationDetails: "missing recipient",
+			Diagnostics:       "rowid=111 bearer abc.def",
+		}},
+		Metadata: metadata,
+	})
+	if err != nil {
+		t.Fatalf("AdvanceAfterBatch() error = %v", err)
+	}
+	if !result.Advanced {
+		t.Fatalf("Advanced = false, want true")
+	}
+
+	status, err := store.LoadStreamStatus(ctx, stream)
+	if err != nil {
+		t.Fatalf("LoadStreamStatus() error = %v", err)
+	}
+	assertTestCursorEqual(t, *status.Cursor, proposed)
+	if len(status.Quarantines) != 1 {
+		t.Fatalf("quarantines = %#v, want one", status.Quarantines)
+	}
+	assertNoForbiddenTestDiagnostics(t, status.Quarantines[0].Diagnostics)
+	wantMetadata := metadata
+	wantMetadata.LastError = "cloud validation failed [redacted]"
+	assertTestMetadataEqual(t, status.Metadata, wantMetadata)
+}
+
+func TestAdvanceAfterBatchRollsBackCursorQuarantineAndMetadataOnPersistenceFailure(t *testing.T) {
+	ctx := context.Background()
+	store := NewSQLiteStore(t.TempDir())
+	stream := SourceStream{SourceSystem: "apple_mail", SourceAccount: "work@example.test", SourceStreamID: "mailbox:inbox"}
+	previous := testMailCursor("mailbox:inbox", "100", "2026-06-01T10:00:00Z", "m100")
+	proposed := testMailCursor("mailbox:inbox", "111", "2026-06-01T10:06:00Z", "m111")
+	metadata := testRunMetadata("cloud validation failed bearer abc.def")
+	if err := store.SaveCursor(ctx, stream, previous); err != nil {
+		t.Fatalf("SaveCursor() error = %v", err)
+	}
+	if err := store.InjectAtomicWriteFailure(ctx, stream); err != nil {
+		t.Fatalf("InjectAtomicWriteFailure() error = %v", err)
+	}
+
+	_, err := store.AdvanceAfterBatch(ctx, BatchAdvance{
+		Stream:         stream,
+		ExpectedCursor: previous,
+		ProposedCursor: proposed,
+		ItemResults:    []ItemResult{{SourceMessageID: "m111", Result: ItemResultInvalid}},
+		Quarantines: []QuarantineRecord{{
+			SourceMessageID:   "m111",
+			SourceIdentity:    "apple_mail:work@example.test:mailbox:inbox:m111",
+			ValidationDetails: "missing recipient",
+			Diagnostics:       "rowid=111 reason=missing_recipient",
+		}},
+		Metadata: metadata,
+	})
+	if err == nil {
+		t.Fatalf("AdvanceAfterBatch() error = nil, want injected failure")
+	}
+
+	status, err := store.LoadStreamStatus(ctx, stream)
+	if err != nil {
+		t.Fatalf("LoadStreamStatus() error = %v", err)
+	}
+	assertTestCursorEqual(t, *status.Cursor, previous)
+	if len(status.Quarantines) != 0 {
+		t.Fatalf("quarantines = %#v, want none after rollback", status.Quarantines)
+	}
+	if !status.Metadata.IsZero() {
+		t.Fatalf("metadata = %#v, want zero after rollback", status.Metadata)
+	}
+}
+
+func TestStreamStatusMetadataAndQuarantinePersistAfterStoreRestart(t *testing.T) {
+	ctx := context.Background()
+	appDataDir := t.TempDir()
+	store := NewSQLiteStore(appDataDir)
+	stream := SourceStream{SourceSystem: "apple_mail", SourceAccount: "work@example.test", SourceStreamID: "mailbox:inbox"}
+	previous := testMailCursor("mailbox:inbox", "100", "2026-06-01T10:00:00Z", "m100")
+	proposed := testMailCursor("mailbox:inbox", "111", "2026-06-01T10:06:00Z", "m111")
+	metadata := testRunMetadata("cloud validation failed bearer abc.def")
+	if err := store.SaveCursor(ctx, stream, previous); err != nil {
+		t.Fatalf("SaveCursor() error = %v", err)
+	}
+	_, err := store.AdvanceAfterBatch(ctx, BatchAdvance{
+		Stream:         stream,
+		ExpectedCursor: previous,
+		ProposedCursor: proposed,
+		ItemResults:    []ItemResult{{SourceMessageID: "m111", Result: ItemResultInvalid}},
+		Quarantines: []QuarantineRecord{{
+			SourceMessageID:   "m111",
+			SourceIdentity:    "apple_mail:work@example.test:mailbox:inbox:m111",
+			ValidationDetails: "missing recipient",
+			Diagnostics:       "rowid=111 reason=missing_recipient",
+		}},
+		Metadata: metadata,
+	})
+	if err != nil {
+		t.Fatalf("AdvanceAfterBatch() error = %v", err)
+	}
+
+	restarted, err := store.Restart(ctx)
+	if err != nil {
+		t.Fatalf("Restart() error = %v", err)
+	}
+	status, err := restarted.LoadStreamStatus(ctx, stream)
+	if err != nil {
+		t.Fatalf("LoadStreamStatus() after restart error = %v", err)
+	}
+	assertTestCursorEqual(t, *status.Cursor, proposed)
+	if len(status.Quarantines) != 1 {
+		t.Fatalf("quarantines after restart = %#v, want one", status.Quarantines)
+	}
+	wantMetadata := metadata
+	wantMetadata.LastError = "cloud validation failed [redacted]"
+	assertTestMetadataEqual(t, status.Metadata, wantMetadata)
+}
+
 func testMailCursor(mailboxID, highestRowID, lastTimestamp, tieBreakerMessageID string) CursorEnvelope {
 	return CursorEnvelope{
 		Version:      1,
@@ -498,6 +737,27 @@ func assertNoForbiddenTestDiagnostics(t *testing.T, surface string) {
 		if strings.Contains(strings.ToLower(surface), strings.ToLower(forbidden)) {
 			t.Fatalf("diagnostic surface leaked %q: %q", forbidden, surface)
 		}
+	}
+}
+
+func testRunMetadata(lastError string) SyncRunMetadata {
+	return SyncRunMetadata{
+		LastStartedAt:    time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC),
+		LastFinishedAt:   time.Date(2026, 6, 1, 12, 1, 0, 0, time.UTC),
+		LastSuccessfulAt: time.Date(2026, 6, 1, 12, 1, 0, 0, time.UTC),
+		CreatedCount:     3,
+		DuplicateCount:   2,
+		InvalidCount:     1,
+		QuarantinedCount: 1,
+		ErrorCount:       1,
+		LastError:        lastError,
+	}
+}
+
+func assertTestMetadataEqual(t *testing.T, got, want SyncRunMetadata) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("metadata = %#v, want %#v", got, want)
 	}
 }
 

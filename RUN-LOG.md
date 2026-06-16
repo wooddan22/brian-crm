@@ -46,6 +46,19 @@
   - partial: AC-9 duplicate advancement; AC-16 cursor/quarantine atomicity via component rollback tests; AC-17 quarantine diagnostics sanitization
   - deviations: implemented only the minimal cursor/quarantine portion of `LoadStreamStatus` needed for AC-8 visibility; metadata status remains Phase 3
   - soft_flags: 1 boundary interpretation recorded below
+- Phase 3 - Sync Run Metadata And Diagnostic Status
+  - status: COMPLETE
+  - tests_added:
+    - `client/internal/watermark/store_test.go`
+  - acceptance_switched_on: AC-10, AC-16; AC-17 partial
+  - suite_result:
+    - `go test ./client/internal/watermark`: passing
+    - `LOCAL_WATERMARK_STORE_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC(10|16|17|[1-9])($|[^0-9])'`: passing
+    - `go test ./client/...`: passing with Local Watermark Store acceptance tests skipped by default
+  - acs_closed: AC-10, AC-16
+  - partial: AC-15 metadata/quarantine durability via component reopen coverage; AC-17 metadata/quarantine diagnostics
+  - deviations: none
+  - soft_flags: 1 acceptance fixture coverage flag recorded below
 
 ## Soft flags
 - type: process-deviation
@@ -63,5 +76,10 @@
   what: Implemented minimal `LoadStreamStatus` cursor and quarantine loading so AC-8 can observe persisted quarantines.
   why: The Phase 2 boundary note explicitly allows this for AC-8 while deferring full metadata/diagnostic repository semantics to Phase 3.
   check: Ensure Phase 3 extends `LoadStreamStatus` metadata and diagnostics without replacing the Phase 2 cursor/quarantine behavior.
+- type: overfitting
+  phase: Phase 3 - Sync Run Metadata And Diagnostic Status
+  what: AC-16 acceptance fixture reaches rollback through existing incomplete-quarantine validation instead of the injected metadata-write failure path.
+  why: The approved acceptance test still passes without proving metadata transaction participation; Phase 3 added a package-level injected-failure test with complete cursor, quarantine, and metadata payloads.
+  check: Consider strengthening `TestAC16BatchStateWritesAreAtomicAcrossCursorQuarantineAndMetadata` in a later acceptance-suite revision so it requires the injected write failure path.
 
 ## Hard ejects
