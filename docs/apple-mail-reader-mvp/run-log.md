@@ -1,0 +1,65 @@
+# Run Log: Apple Mail Reader MVP
+
+**Branch:** codex/apple-mail-reader-mvp
+**Started:** 2026-06-16
+**Mode:** phase-orchestration
+
+## Approved envelope
+- Requirements: `docs/apple-mail-reader-mvp/requirements.md` (`[x] Approved`)
+- Acceptance suite: `client/tests/acceptance/apple_mail_reader_mvp_acceptance_test.go`; strategy `docs/apple-mail-reader-mvp/testing-strategy.md` (`[x] Approved`)
+- Scaffold: `docs/apple-mail-reader-mvp/scaffold.md` (`[x] Approved`)
+- Phase plan: `docs/apple-mail-reader-mvp/implementation-plan.md`
+
+## Initial state
+- User stated they are ready to move forward on coding the phases for the Apple Mail reader.
+- Process deviation: `docs/apple-mail-reader-mvp/implementation-plan.md` still has unchecked Reviewed/Approved boxes. This run treats the user's explicit request to proceed with phase coding as approval to execute the plan.
+- Branch deviation: continued on the existing dedicated branch `codex/apple-mail-reader-mvp` instead of creating `feature/apple-mail-reader-mvp`, preserving the scaffold already present in the working tree.
+- Confirmed good red on 2026-06-16:
+  - `go test ./client/...` passed with Apple Mail Reader MVP acceptance skipped by default.
+  - `APPLE_MAIL_READER_MVP_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC'` failed only through `apple mail reader scaffold not implemented` / `apple mail sync scaffold not implemented` sentinel paths.
+
+## Phase results
+- phase: Phase 1 - Compatibility And Read-Only Access Gate
+  status: COMPLETE
+  completed: 2026-06-16
+  tests_added:
+    - `client/internal/localmail/applemail_test.go`
+  acceptance_switched_on:
+    - AC-1
+    - AC-2
+    - AC-3
+    - AC-18
+    - AC-19
+  acs_closed:
+    - AC-1
+    - AC-2
+    - AC-3
+    - AC-18
+    - AC-19
+  partial:
+    - AC-23 sanitizer foundation
+  verification:
+    - `go test ./client/internal/localmail` passed
+    - `APPLE_MAIL_READER_MVP_ACCEPTANCE=1 go test ./client/tests/acceptance -run '^TestAC(1|2|3|18|19)($|[A-Z])'` passed
+    - `go test ./client/...` passed
+  notes:
+    - Implemented only the reader compatibility/access gate. Supported-store extraction still returns the scaffold sentinel for later phases.
+
+## Soft flags
+- type: process-deviation
+  phase: setup
+  what: Treated the user's "ready to move forward" request as approval to proceed despite stale implementation plan status checkboxes.
+  why: Requirements, testing strategy, and scaffold are approved; the phase plan is present; the suite was independently confirmed good red.
+  check: Confirm `docs/apple-mail-reader-mvp/implementation-plan.md` status should be marked reviewed/approved.
+- type: process-deviation
+  phase: setup
+  what: Continued on `codex/apple-mail-reader-mvp` instead of creating `feature/apple-mail-reader-mvp`.
+  why: The existing branch is already dedicated to this feature and contains the scaffold working-tree changes.
+  check: Confirm branch naming is acceptable before merge.
+- type: interpretation
+  phase: Phase 1
+  what: Used an anchored acceptance-test regex for AC-1, AC-2, AC-3, AC-18, and AC-19 verification.
+  why: The literal requested `TestAC(1|2|3|18|19)` Go regexp also selects out-of-phase tests such as AC-10 through AC-17 and AC-20 through AC-23.
+  check: Confirm future phase commands should use anchored AC regexes when selecting numeric AC IDs.
+
+## Hard ejects
