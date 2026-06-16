@@ -718,6 +718,142 @@ func TestStreamStatusMetadataAndQuarantinePersistAfterStoreRestart(t *testing.T)
 	assertTestMetadataEqual(t, status.Metadata, wantMetadata)
 }
 
+func TestAdvanceCompareAndSwapWritesProposedWhenExpectedMatchesCurrent(t *testing.T) {
+	ctx := context.Background()
+	store := NewSQLiteStore(t.TempDir())
+	stream := SourceStream{SourceSystem: "apple_mail", SourceAccount: "work@example.test", SourceStreamID: "mailbox:inbox"}
+	expected := testMailCursor("mailbox:inbox", "100", "2026-06-01T10:00:00Z", "m100")
+	proposed := testMailCursor("mailbox:inbox", "110", "2026-06-01T10:05:00Z", "m110")
+	if err := store.SaveCursor(ctx, stream, expected); err != nil {
+		t.Fatalf("SaveCursor() error = %v", err)
+	}
+
+	result, err := store.AdvanceCompareAndSwap(ctx, stream, expected, proposed)
+	if err != nil {
+		t.Fatalf("AdvanceCompareAndSwap() error = %v", err)
+	}
+	if !result.Advanced || result.Conflict {
+		t.Fatalf("AdvanceCompareAndSwap() result = %#v, want advanced without conflict", result)
+	}
+	assertTestCursorEqual(t, result.Cursor, proposed)
+	got, err := store.LoadCursor(ctx, stream)
+	if err != nil {
+		t.Fatalf("LoadCursor() error = %v", err)
+	}
+	assertTestCursorEqual(t, got, proposed)
+}
+
+func TestAdvanceCompareAndSwapStaleConflictPreservesCurrentCursor(t *testing.T) {
+	ctx := context.Background()
+	store := NewSQLiteStore(t.TempDir())
+	stream := SourceStream{SourceSystem: "apple_mail", SourceAccount: "work@example.test", SourceStreamID: "mailbox:inbox"}
+	expected := testMailCursor("mailbox:inbox", "100", "2026-06-01T10:00:00Z", "m100")
+	current := testMailCursor("mailbox:inbox", "120", "2026-06-01T10:10:00Z", "m120")
+	proposed := testMailCursor("mailbox:inbox", "110", "2026-06-01T10:05:00Z", "m110")
+	if err := store.SaveCursor(ctx, stream, current); err != nil {
+		t.Fatalf("SaveCursor() error = %v", err)
+	}
+
+	result, err := store.AdvanceCompareAndSwap(ctx, stream, expected, proposed)
+	if !errors.Is(err, ErrStaleCursorConflict) {
+		t.Fatalf("AdvanceCompareAndSwap() error = %v, want ErrStaleCursorConflict", err)
+	}
+	if result.Advanced || !result.Conflict {
+		t.Fatalf("AdvanceCompareAndSwap() result = %#v, want conflict without advancement", result)
+	}
+	assertTestCursorEqual(t, result.Cursor, current)
+	got, err := store.LoadCursor(ctx, stream)
+	if err != nil {
+		t.Fatalf("LoadCursor() error = %v", err)
+	}
+	assertTestCursorEqual(t, got, current)
+}
+
+func TestAdvanceCompareAndSwapScopesByFullSourceStream(t *testing.T) {
+	ctx := context.Background()
+	store := NewSQLiteStore(t.TempDir())
+	inbox := SourceStream{SourceSystem: "apple_mail", SourceAccount: "work@example.test", SourceStreamID: "mailbox:inbox"}
+	sent := SourceStream{SourceSystem: "apple_mail", SourceAccount: "work@example.test", SourceStreamID: "mailbox:sent"}
+	inboxExpected := testMailCursor("mailbox:inbox", "100", "2026-06-01T10:00:00Z", "m100")
+	inboxProposed := testMailCursor("mailbox:inbox", "110", "2026-06-01T10:05:00Z", "m110")
+	sentCurrent := testMailCursor("mailbox:sent", "205", "2026-06-02T11:00:00Z", "m205")
+	if err := store.SaveCursor(ctx, inbox, inboxExpected); err != nil {
+		t.Fatalf("SaveCursor(inbox) error = %v", err)
+	}
+	if err := store.SaveCursor(ctx, sent, sentCurrent); err != nil {
+		t.Fatalf("SaveCursor(sent) error = %v", err)
+	}
+
+	result, err := store.AdvanceCompareAndSwap(ctx, inbox, inboxExpected, inboxProposed)
+	if err != nil {
+		t.Fatalf("AdvanceCompareAndSwap(inbox) error = %v", err)
+	}
+	if !result.Advanced {
+		t.Fatalf("AdvanceCompareAndSwap(inbox) Advanced = false, want true")
+	}
+	gotSent, err := store.LoadCursor(ctx, sent)
+	if err != nil {
+		t.Fatalf("LoadCursor(sent) error = %v", err)
+	}
+	assertTestCursorEqual(t, gotSent, sentCurrent)
+}
+
+func TestTryAcquireStreamLockRejectsSameStreamUntilReleased(t *testing.T) {
+	ctx := context.Background()
+	store := NewSQLiteStore(t.TempDir())
+	stream := SourceStream{SourceSystem: "imessage", SourceAccount: "+15551234567", SourceStreamID: "chat:abc"}
+
+	lock, first, err := store.TryAcquireStreamLock(ctx, stream)
+	if err != nil {
+		t.Fatalf("TryAcquireStreamLock(first) error = %v", err)
+	}
+	if !first.Acquired || first.Delayed || first.Scanned || first.Uploaded {
+		t.Fatalf("first lock outcome = %#v, want acquired only", first)
+	}
+	secondLock, second, err := store.TryAcquireStreamLock(ctx, stream)
+	if err != nil {
+		t.Fatalf("TryAcquireStreamLock(second) error = %v", err)
+	}
+	if secondLock != nil {
+		t.Fatalf("second lock = %#v, want nil while stream is locked", secondLock)
+	}
+	if second.Acquired || !second.Delayed || second.Scanned || second.Uploaded {
+		t.Fatalf("second lock outcome = %#v, want delayed without scan/upload", second)
+	}
+	if err := lock.Release(); err != nil {
+		t.Fatalf("Release() error = %v", err)
+	}
+	reacquired, third, err := store.TryAcquireStreamLock(ctx, stream)
+	if err != nil {
+		t.Fatalf("TryAcquireStreamLock(after release) error = %v", err)
+	}
+	defer reacquired.Release()
+	if !third.Acquired || third.Delayed {
+		t.Fatalf("third lock outcome = %#v, want acquired after release", third)
+	}
+}
+
+func TestTryAcquireStreamLockAllowsDifferentStreams(t *testing.T) {
+	ctx := context.Background()
+	store := NewSQLiteStore(t.TempDir())
+	inbox := SourceStream{SourceSystem: "apple_mail", SourceAccount: "work@example.test", SourceStreamID: "mailbox:inbox"}
+	sent := SourceStream{SourceSystem: "apple_mail", SourceAccount: "work@example.test", SourceStreamID: "mailbox:sent"}
+
+	inboxLock, inboxOutcome, err := store.TryAcquireStreamLock(ctx, inbox)
+	if err != nil {
+		t.Fatalf("TryAcquireStreamLock(inbox) error = %v", err)
+	}
+	defer inboxLock.Release()
+	sentLock, sentOutcome, err := store.TryAcquireStreamLock(ctx, sent)
+	if err != nil {
+		t.Fatalf("TryAcquireStreamLock(sent) error = %v", err)
+	}
+	defer sentLock.Release()
+	if !inboxOutcome.Acquired || !sentOutcome.Acquired {
+		t.Fatalf("lock outcomes = %#v and %#v, want both acquired for different streams", inboxOutcome, sentOutcome)
+	}
+}
+
 func testMailCursor(mailboxID, highestRowID, lastTimestamp, tieBreakerMessageID string) CursorEnvelope {
 	return CursorEnvelope{
 		Version:      1,

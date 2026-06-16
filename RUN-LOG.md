@@ -59,6 +59,19 @@
   - partial: AC-15 metadata/quarantine durability via component reopen coverage; AC-17 metadata/quarantine diagnostics
   - deviations: none
   - soft_flags: 1 acceptance fixture coverage flag recorded below
+- Phase 4 - Per-Stream Concurrency Controls
+  - status: COMPLETE
+  - tests_added:
+    - `client/internal/watermark/store_test.go`
+  - acceptance_switched_on: AC-11, AC-12
+  - suite_result:
+    - `go test ./client/internal/watermark`: passing
+    - `LOCAL_WATERMARK_STORE_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC(11|12|10|16|17|[1-9])($|[^0-9])'`: passing
+    - `go test ./client/...`: passing with Local Watermark Store acceptance tests skipped by default
+  - acs_closed: AC-11, AC-12
+  - reinforced: AC-7, AC-16 stale/unsafe attempts preserve durable cursor
+  - deviations: none
+  - soft_flags: none
 
 ## Soft flags
 - type: process-deviation

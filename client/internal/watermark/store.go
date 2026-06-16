@@ -45,6 +45,7 @@ type SQLiteStore struct {
 	AppDataDir          string
 	mu                  sync.Mutex
 	failNextAtomicWrite map[string]bool
+	streamLocks         map[string]bool
 }
 
 // NewSQLiteStore returns a local watermark store rooted in the Wails app data
@@ -242,7 +243,74 @@ func (s *SQLiteStore) AdvanceCompareAndSwap(ctx context.Context, stream SourceSt
 	if err := ctx.Err(); err != nil {
 		return AdvanceResult{}, err
 	}
-	return AdvanceResult{}, ErrNotImplemented
+	if err := validateStream(stream); err != nil {
+		return AdvanceResult{}, err
+	}
+	if err := validateCursorForStream(stream, expected); err != nil {
+		return AdvanceResult{}, err
+	}
+	if err := validateCursorForStream(stream, proposed); err != nil {
+		return AdvanceResult{}, err
+	}
+	db, err := s.open(ctx)
+	if err != nil {
+		return AdvanceResult{}, err
+	}
+	defer db.Close()
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return AdvanceResult{}, err
+	}
+	defer tx.Rollback()
+
+	var currentPayload string
+	err = tx.QueryRowContext(ctx, `
+		SELECT cursor_json
+		FROM watermark_cursors
+		WHERE source_system = ? AND source_account = ? AND source_stream_id = ?
+	`, stream.SourceSystem, stream.SourceAccount, stream.SourceStreamID).Scan(&currentPayload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AdvanceResult{Conflict: true}, ErrStaleCursorConflict
+	}
+	if err != nil {
+		return AdvanceResult{}, err
+	}
+	current, err := decodeCursor(currentPayload)
+	if err != nil {
+		return AdvanceResult{}, err
+	}
+	if err := validateCursorForStream(stream, current); err != nil {
+		return AdvanceResult{}, err
+	}
+	if !cursorEnvelopeEqual(current, expected) {
+		return AdvanceResult{Conflict: true, Cursor: current}, ErrStaleCursorConflict
+	}
+
+	proposedPayload, err := json.Marshal(proposed)
+	if err != nil {
+		return AdvanceResult{}, recoverableLocalState("marshal cursor: %v", err)
+	}
+	result, err := tx.ExecContext(ctx, `
+		UPDATE watermark_cursors
+		SET cursor_json = ?, updated_at = ?
+		WHERE source_system = ? AND source_account = ? AND source_stream_id = ? AND cursor_json = ?
+	`, string(proposedPayload), time.Now().UTC().Format(time.RFC3339Nano),
+		stream.SourceSystem, stream.SourceAccount, stream.SourceStreamID, currentPayload)
+	if err != nil {
+		return AdvanceResult{}, err
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return AdvanceResult{}, err
+	}
+	if rowsAffected != 1 {
+		return AdvanceResult{Conflict: true, Cursor: current}, ErrStaleCursorConflict
+	}
+	if err := tx.Commit(); err != nil {
+		return AdvanceResult{}, err
+	}
+	return AdvanceResult{Advanced: true, Cursor: cloneCursorEnvelope(proposed)}, nil
 }
 
 // RecordRunMetadata persists sync-run metadata separately from cursor JSON.
@@ -338,7 +406,20 @@ func (s *SQLiteStore) TryAcquireStreamLock(ctx context.Context, stream SourceStr
 	if err := ctx.Err(); err != nil {
 		return nil, LockOutcome{}, err
 	}
-	return nil, LockOutcome{}, ErrNotImplemented
+	if err := validateStream(stream); err != nil {
+		return nil, LockOutcome{}, err
+	}
+	key := streamStorageKey(stream)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.streamLocks == nil {
+		s.streamLocks = map[string]bool{}
+	}
+	if s.streamLocks[key] {
+		return nil, LockOutcome{Delayed: true}, nil
+	}
+	s.streamLocks[key] = true
+	return &sqliteStreamLock{store: s, key: key}, LockOutcome{Acquired: true}, nil
 }
 
 // ResetCursor clears only the active cursor for one stream, preserving
@@ -677,6 +758,24 @@ func streamStorageKey(stream SourceStream) string {
 	return stream.SourceSystem + "\x00" + stream.SourceAccount + "\x00" + stream.SourceStreamID
 }
 
+type sqliteStreamLock struct {
+	store *SQLiteStore
+	key   string
+	once  sync.Once
+}
+
+func (l *sqliteStreamLock) Release() error {
+	if l == nil || l.store == nil {
+		return nil
+	}
+	l.once.Do(func() {
+		l.store.mu.Lock()
+		defer l.store.mu.Unlock()
+		delete(l.store.streamLocks, l.key)
+	})
+	return nil
+}
+
 func sanitizeDiagnostic(diagnostic string) string {
 	redacted := diagnostic
 	for _, pattern := range diagnosticRedactionPatterns {
@@ -704,6 +803,21 @@ func cloneCursorEnvelope(cursor CursorEnvelope) CursorEnvelope {
 		cloned.Values[key] = value
 	}
 	return cloned
+}
+
+func cursorEnvelopeEqual(left, right CursorEnvelope) bool {
+	if left.Version != right.Version || left.SourceSystem != right.SourceSystem || left.Malformed != right.Malformed {
+		return false
+	}
+	if len(left.Values) != len(right.Values) {
+		return false
+	}
+	for key, leftValue := range left.Values {
+		if right.Values[key] != leftValue {
+			return false
+		}
+	}
+	return true
 }
 
 func recoverableLocalState(format string, args ...any) error {
