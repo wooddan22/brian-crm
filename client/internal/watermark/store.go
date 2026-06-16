@@ -1,6 +1,17 @@
 package watermark
 
-import "context"
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	_ "github.com/mattn/go-sqlite3"
+)
 
 // Store persists and coordinates local source-stream watermark state.
 type Store interface {
@@ -42,7 +53,20 @@ func (s *SQLiteStore) InitialCursor(ctx context.Context, stream SourceStream, re
 	if err := ctx.Err(); err != nil {
 		return CursorEnvelope{}, err
 	}
-	return CursorEnvelope{}, ErrNotImplemented
+	if err := validateStream(stream); err != nil {
+		return CursorEnvelope{}, err
+	}
+	if err := validateCursorForStream(stream, readerInitialCursor); err != nil {
+		return CursorEnvelope{}, err
+	}
+	cursor, err := s.LoadCursor(ctx, stream)
+	if errors.Is(err, sql.ErrNoRows) {
+		return cloneCursorEnvelope(readerInitialCursor), nil
+	}
+	if err != nil {
+		return CursorEnvelope{}, err
+	}
+	return cursor, nil
 }
 
 // SaveCursor validates and persists a versioned cursor for exactly one source
@@ -51,7 +75,30 @@ func (s *SQLiteStore) SaveCursor(ctx context.Context, stream SourceStream, curso
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return ErrNotImplemented
+	if err := validateStream(stream); err != nil {
+		return err
+	}
+	if err := validateCursorForStream(stream, cursor); err != nil {
+		return err
+	}
+	db, err := s.open(ctx)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	payload, err := json.Marshal(cursor)
+	if err != nil {
+		return recoverableLocalState("marshal cursor: %v", err)
+	}
+	_, err = db.ExecContext(ctx, `
+		INSERT INTO watermark_cursors(source_system, source_account, source_stream_id, cursor_json, updated_at)
+		VALUES(?, ?, ?, ?, ?)
+		ON CONFLICT(source_system, source_account, source_stream_id) DO UPDATE SET
+			cursor_json = excluded.cursor_json,
+			updated_at = excluded.updated_at
+	`, stream.SourceSystem, stream.SourceAccount, stream.SourceStreamID, string(payload), time.Now().UTC().Format(time.RFC3339Nano))
+	return err
 }
 
 // LoadCursor returns the durable cursor for exactly one source stream.
@@ -59,7 +106,32 @@ func (s *SQLiteStore) LoadCursor(ctx context.Context, stream SourceStream) (Curs
 	if err := ctx.Err(); err != nil {
 		return CursorEnvelope{}, err
 	}
-	return CursorEnvelope{}, ErrNotImplemented
+	if err := validateStream(stream); err != nil {
+		return CursorEnvelope{}, err
+	}
+	db, err := s.open(ctx)
+	if err != nil {
+		return CursorEnvelope{}, err
+	}
+	defer db.Close()
+
+	var payload string
+	err = db.QueryRowContext(ctx, `
+		SELECT cursor_json
+		FROM watermark_cursors
+		WHERE source_system = ? AND source_account = ? AND source_stream_id = ?
+	`, stream.SourceSystem, stream.SourceAccount, stream.SourceStreamID).Scan(&payload)
+	if err != nil {
+		return CursorEnvelope{}, err
+	}
+	cursor, err := decodeCursor(payload)
+	if err != nil {
+		return CursorEnvelope{}, err
+	}
+	if err := validateCursorForStream(stream, cursor); err != nil {
+		return CursorEnvelope{}, err
+	}
+	return cursor, nil
 }
 
 // AdvanceAfterBatch atomically applies safe cloud results, quarantines, and
@@ -129,7 +201,7 @@ func (s *SQLiteStore) Restart(ctx context.Context) (Store, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return nil, ErrNotImplemented
+	return NewSQLiteStore(s.AppDataDir), nil
 }
 
 // InjectAtomicWriteFailure configures the scaffold or test harness to fail the
@@ -145,4 +217,118 @@ func (s *SQLiteStore) InjectAtomicWriteFailure(ctx context.Context, stream Sourc
 // storage.
 func (s *SQLiteStore) DataDirectory() string {
 	return s.AppDataDir
+}
+
+func (s *SQLiteStore) open(ctx context.Context) (*sql.DB, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.AppDataDir == "" {
+		return nil, fmt.Errorf("watermark app data directory is required")
+	}
+	if err := os.MkdirAll(s.AppDataDir, 0o700); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite3", filepath.Join(s.AppDataDir, "watermark-store.sqlite"))
+	if err != nil {
+		return nil, err
+	}
+	if err := ensureSchema(ctx, db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+func ensureSchema(ctx context.Context, db *sql.DB) error {
+	_, err := db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS watermark_cursors (
+			source_system TEXT NOT NULL,
+			source_account TEXT NOT NULL,
+			source_stream_id TEXT NOT NULL,
+			cursor_json TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY(source_system, source_account, source_stream_id)
+		)
+	`)
+	return err
+}
+
+func validateStream(stream SourceStream) error {
+	if stream.SourceSystem == "" {
+		return recoverableLocalState("stream source_system is required")
+	}
+	if stream.SourceAccount == "" {
+		return recoverableLocalState("stream source_account is required")
+	}
+	if stream.SourceStreamID == "" {
+		return recoverableLocalState("stream source_stream_id is required")
+	}
+	return nil
+}
+
+func validateCursorForStream(stream SourceStream, cursor CursorEnvelope) error {
+	if cursor.Malformed {
+		return recoverableLocalState("cursor is marked malformed")
+	}
+	if cursor.Version == 0 {
+		return recoverableLocalState("cursor version is required")
+	}
+	if cursor.Version != 1 {
+		return recoverableLocalState("unsupported cursor version %d", cursor.Version)
+	}
+	if cursor.SourceSystem == "" {
+		return recoverableLocalState("cursor source_system is required")
+	}
+	if cursor.SourceSystem != stream.SourceSystem {
+		return recoverableLocalState("cursor source_system %q does not match stream source_system %q", cursor.SourceSystem, stream.SourceSystem)
+	}
+	switch cursor.SourceSystem {
+	case "apple_mail":
+		return requireCursorFields(cursor, "mailbox_id", "highest_rowid", "last_source_timestamp", "tie_breaker_message_id")
+	case "imessage":
+		return requireCursorFields(cursor, "stream_identity", "highest_message_rowid", "last_source_timestamp")
+	default:
+		return recoverableLocalState("unsupported cursor source_system %q", cursor.SourceSystem)
+	}
+}
+
+func requireCursorFields(cursor CursorEnvelope, fields ...string) error {
+	if cursor.Values == nil {
+		return recoverableLocalState("cursor values are required")
+	}
+	for _, field := range fields {
+		if cursor.Values[field] == "" {
+			return recoverableLocalState("cursor field %q is required", field)
+		}
+	}
+	return nil
+}
+
+func decodeCursor(payload string) (CursorEnvelope, error) {
+	var cursor CursorEnvelope
+	if err := json.Unmarshal([]byte(payload), &cursor); err != nil {
+		return CursorEnvelope{}, recoverableLocalState("decode cursor JSON: %v", err)
+	}
+	if cursor.Values == nil {
+		cursor.Values = map[string]string{}
+	}
+	return cursor, nil
+}
+
+func cloneCursorEnvelope(cursor CursorEnvelope) CursorEnvelope {
+	cloned := CursorEnvelope{
+		Version:      cursor.Version,
+		SourceSystem: cursor.SourceSystem,
+		Values:       map[string]string{},
+		Malformed:    cursor.Malformed,
+	}
+	for key, value := range cursor.Values {
+		cloned.Values[key] = value
+	}
+	return cloned
+}
+
+func recoverableLocalState(format string, args ...any) error {
+	return &RecoverableLocalStateError{Reason: fmt.Sprintf(format, args...)}
 }

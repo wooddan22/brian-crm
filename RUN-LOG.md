@@ -20,6 +20,19 @@
 - Branch deviation: `git switch -c feature/local-watermark-store` failed due local Git ref namespace creation error, so this run continues on the existing dedicated `local-watermark-store` branch.
 
 ## Phase results
+- Phase 1 - Stream Cursor Domain And Durable Persistence
+  - status: COMPLETE
+  - tests_added:
+    - `client/internal/watermark/store_test.go`
+  - acceptance_switched_on: AC-1, AC-2, AC-3, AC-4, AC-5
+  - suite_result:
+    - `go test ./client/internal/watermark`: passing
+    - `LOCAL_WATERMARK_STORE_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC[1-5]($|[^0-9])'`: passing
+    - `go test ./client/...`: passing with Local Watermark Store acceptance tests skipped by default
+  - acs_closed: AC-1, AC-2, AC-3, AC-4, AC-5
+  - partial: AC-15 cursor durability via component reopen test; AC-17 recoverable validation errors
+  - deviations: none
+  - soft_flags: none
 
 ## Soft flags
 - type: process-deviation
@@ -34,4 +47,3 @@
   check: Confirm branch naming is acceptable before merge.
 
 ## Hard ejects
-
