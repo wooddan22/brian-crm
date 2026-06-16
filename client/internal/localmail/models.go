@@ -32,10 +32,3 @@ type Message struct {
 	ReceivedAt         *time.Time        `json:"received_at,omitempty"`
 	ParticipantHandles []string          `json:"participant_handles,omitempty"`
 }
-
-type ScanCursor struct {
-	Account       string
-	Mailbox       string
-	LastMessageID string
-	LastScannedAt time.Time
-}

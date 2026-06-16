@@ -10,6 +10,7 @@
 - Duplicate mailbox preference is an implementation choice: `sent/outbox`, then `inbox`, then `archive/all`, then other non-excluded mailboxes.
 - HTML retention currently uses a 1 MiB fixture-side limit until the production ingestion body-size budget is confirmed.
 - The approved requirements, scaffold, testing strategy, and implementation plan files are still untracked in the worktree; the runnable acceptance test and implementation commits are tracked.
+- Follow-up sync cleanup resolved the old `localmail.Scanner` question by removing that path and routing top-level sync through `AppleMailReader`.
 
 ## Acceptance Criteria Status
 | AC-ID | Criterion | Status | Evidence |
@@ -109,7 +110,7 @@
 
 ## Open Questions / Follow-ups
 - Track or intentionally discard the uncommitted approved docs: `requirements.md`, `scaffold.md`, `testing-strategy.md`, and `implementation-plan.md`.
-- Decide whether to commit the existing `client/internal/localmail/scanner.go` scaffold behavior change.
+- Commit or review the follow-up removal of `client/internal/localmail/scanner.go` and the `sync.Run` wiring to `AppleMailReader`.
 - Confirm duplicate-mailbox priority and HTML retention limit before production adapter work.
 - Add real Apple Mail filesystem fixtures and adapter tests before shipping extraction against live Mail stores.
 
