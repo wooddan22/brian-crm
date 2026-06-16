@@ -72,6 +72,19 @@
   - reinforced: AC-7, AC-16 stale/unsafe attempts preserve durable cursor
   - deviations: none
   - soft_flags: none
+- Phase 5 - Debug Reset And Full Purge
+  - status: COMPLETE
+  - tests_added:
+    - `client/internal/watermark/store_test.go`
+  - acceptance_switched_on: AC-13, AC-14
+  - suite_result:
+    - `go test ./client/internal/watermark`: passing
+    - `LOCAL_WATERMARK_STORE_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC(13|14|11|12|10|16|17|[1-9])($|[^0-9])'`: passing
+    - `go test ./client/...`: passing with Local Watermark Store acceptance tests skipped by default
+  - acs_closed: AC-13, AC-14
+  - reinforced: AC-2 full source-stream scoping for reset and purge
+  - deviations: none
+  - soft_flags: none
 
 ## Soft flags
 - type: process-deviation

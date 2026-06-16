@@ -2,6 +2,7 @@ package watermark
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"testing"
@@ -854,6 +855,109 @@ func TestTryAcquireStreamLockAllowsDifferentStreams(t *testing.T) {
 	}
 }
 
+func TestResetCursorClearsCursorAndPreservesQuarantineAndMetadata(t *testing.T) {
+	ctx := context.Background()
+	store := NewSQLiteStore(t.TempDir())
+	stream := SourceStream{SourceSystem: "apple_mail", SourceAccount: "work@example.test", SourceStreamID: "mailbox:inbox"}
+	seed := seedTestStreamState(t, ctx, store, stream, testMailCursor("mailbox:inbox", "500", "2026-06-01T10:00:00Z", "m500"))
+
+	if err := store.ResetCursor(ctx, stream); err != nil {
+		t.Fatalf("ResetCursor() error = %v", err)
+	}
+	if _, err := store.LoadCursor(ctx, stream); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("LoadCursor() after reset error = %v, want sql.ErrNoRows", err)
+	}
+	status, err := store.LoadStreamStatus(ctx, stream)
+	if err != nil {
+		t.Fatalf("LoadStreamStatus() after reset error = %v", err)
+	}
+	if status.Cursor != nil {
+		t.Fatalf("cursor after reset = %#v, want nil", status.Cursor)
+	}
+	assertTestQuarantinesEqual(t, status.Quarantines, seed.Quarantines)
+	assertTestMetadataEqual(t, status.Metadata, seed.Metadata)
+}
+
+func TestPurgeStreamRemovesCursorQuarantinesAndMetadata(t *testing.T) {
+	ctx := context.Background()
+	store := NewSQLiteStore(t.TempDir())
+	stream := SourceStream{SourceSystem: "imessage", SourceAccount: "+15551234567", SourceStreamID: "chat:abc"}
+	seedTestStreamState(t, ctx, store, stream, testIMessageCursor("chat:abc", "500", "2026-06-01T10:00:00Z", "guid-500"))
+
+	if err := store.PurgeStream(ctx, stream); err != nil {
+		t.Fatalf("PurgeStream() error = %v", err)
+	}
+	if _, err := store.LoadCursor(ctx, stream); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("LoadCursor() after purge error = %v, want sql.ErrNoRows", err)
+	}
+	status, err := store.LoadStreamStatus(ctx, stream)
+	if err != nil {
+		t.Fatalf("LoadStreamStatus() after purge error = %v", err)
+	}
+	if status.Cursor != nil || len(status.Quarantines) != 0 || !status.Metadata.IsZero() {
+		t.Fatalf("status after purge = %#v, want all selected stream records removed", status)
+	}
+}
+
+func TestResetCursorPreservesNeighboringStreamsByFullSourceStream(t *testing.T) {
+	ctx := context.Background()
+	store := NewSQLiteStore(t.TempDir())
+	target := SourceStream{SourceSystem: "apple_mail", SourceAccount: "work@example.test", SourceStreamID: "mailbox:inbox"}
+	sameAccountDifferentStream := SourceStream{SourceSystem: "apple_mail", SourceAccount: "work@example.test", SourceStreamID: "mailbox:sent"}
+	differentAccount := SourceStream{SourceSystem: "apple_mail", SourceAccount: "personal@example.test", SourceStreamID: "mailbox:inbox"}
+	targetSeed := seedTestStreamState(t, ctx, store, target, testMailCursor("mailbox:inbox", "500", "2026-06-01T10:00:00Z", "m500"))
+	sameAccountSeed := seedTestStreamState(t, ctx, store, sameAccountDifferentStream, testMailCursor("mailbox:sent", "600", "2026-06-01T11:00:00Z", "m600"))
+	differentAccountSeed := seedTestStreamState(t, ctx, store, differentAccount, testMailCursor("mailbox:inbox", "700", "2026-06-01T12:00:00Z", "m700"))
+
+	if err := store.ResetCursor(ctx, target); err != nil {
+		t.Fatalf("ResetCursor() error = %v", err)
+	}
+	targetStatus, err := store.LoadStreamStatus(ctx, target)
+	if err != nil {
+		t.Fatalf("LoadStreamStatus(target) error = %v", err)
+	}
+	if targetStatus.Cursor != nil {
+		t.Fatalf("target cursor after reset = %#v, want nil", targetStatus.Cursor)
+	}
+	assertTestQuarantinesEqual(t, targetStatus.Quarantines, targetSeed.Quarantines)
+	assertTestMetadataEqual(t, targetStatus.Metadata, targetSeed.Metadata)
+	assertTestStreamState(t, ctx, store, sameAccountSeed)
+	assertTestStreamState(t, ctx, store, differentAccountSeed)
+}
+
+func TestPurgeStreamPreservesNeighboringStreamsByFullSourceStream(t *testing.T) {
+	ctx := context.Background()
+	store := NewSQLiteStore(t.TempDir())
+	target := SourceStream{SourceSystem: "imessage", SourceAccount: "+15551234567", SourceStreamID: "chat:abc"}
+	sameAccountDifferentStream := SourceStream{SourceSystem: "imessage", SourceAccount: "+15551234567", SourceStreamID: "chat:def"}
+	differentAccount := SourceStream{SourceSystem: "imessage", SourceAccount: "+15559876543", SourceStreamID: "chat:abc"}
+	seedTestStreamState(t, ctx, store, target, testIMessageCursor("chat:abc", "500", "2026-06-01T10:00:00Z", "guid-500"))
+	sameAccountSeed := seedTestStreamState(t, ctx, store, sameAccountDifferentStream, testIMessageCursor("chat:def", "600", "2026-06-01T11:00:00Z", "guid-600"))
+	differentAccountSeed := seedTestStreamState(t, ctx, store, differentAccount, testIMessageCursor("chat:abc", "700", "2026-06-01T12:00:00Z", "guid-700"))
+
+	if err := store.PurgeStream(ctx, target); err != nil {
+		t.Fatalf("PurgeStream() error = %v", err)
+	}
+	targetStatus, err := store.LoadStreamStatus(ctx, target)
+	if err != nil {
+		t.Fatalf("LoadStreamStatus(target) error = %v", err)
+	}
+	if targetStatus.Cursor != nil || len(targetStatus.Quarantines) != 0 || !targetStatus.Metadata.IsZero() {
+		t.Fatalf("target status after purge = %#v, want empty", targetStatus)
+	}
+	assertTestStreamState(t, ctx, store, sameAccountSeed)
+	assertTestStreamState(t, ctx, store, differentAccountSeed)
+}
+
+func TestDebugResetAndPurgeRemainInternalRepositoryMaintenanceMethods(t *testing.T) {
+	type developerMaintenanceStore interface {
+		ResetCursor(context.Context, SourceStream) error
+		PurgeStream(context.Context, SourceStream) error
+	}
+	var _ developerMaintenanceStore = NewSQLiteStore(t.TempDir())
+	var _ Store = NewSQLiteStore(t.TempDir())
+}
+
 func testMailCursor(mailboxID, highestRowID, lastTimestamp, tieBreakerMessageID string) CursorEnvelope {
 	return CursorEnvelope{
 		Version:      1,
@@ -864,6 +968,69 @@ func testMailCursor(mailboxID, highestRowID, lastTimestamp, tieBreakerMessageID 
 			"last_source_timestamp":  lastTimestamp,
 			"tie_breaker_message_id": tieBreakerMessageID,
 		},
+	}
+}
+
+type testSeededStreamState struct {
+	Stream      SourceStream
+	Cursor      CursorEnvelope
+	Quarantines []QuarantineRecord
+	Metadata    SyncRunMetadata
+}
+
+func seedTestStreamState(t *testing.T, ctx context.Context, store Store, stream SourceStream, cursor CursorEnvelope) testSeededStreamState {
+	t.Helper()
+	quarantines := []QuarantineRecord{{
+		SourceMessageID:   "invalid-" + stream.SourceAccount + "-" + stream.SourceStreamID,
+		SourceIdentity:    stream.SourceSystem + ":" + stream.SourceAccount + ":" + stream.SourceStreamID,
+		ValidationDetails: "invalid",
+		Diagnostics:       "sanitized invalid message",
+	}}
+	metadata := testRunMetadata("cloud validation failed bearer abc.def")
+	metadata.LastError = "cloud validation failed [redacted]"
+	if err := store.SaveCursor(ctx, stream, cursor); err != nil {
+		t.Fatalf("SaveCursor(seed) error = %v", err)
+	}
+	result, err := store.AdvanceAfterBatch(ctx, BatchAdvance{
+		Stream:         stream,
+		ExpectedCursor: cursor,
+		ProposedCursor: cursor,
+		ItemResults:    []ItemResult{{SourceMessageID: quarantines[0].SourceMessageID, Result: ItemResultInvalid}},
+		Quarantines:    quarantines,
+		Metadata:       testRunMetadata("cloud validation failed bearer abc.def"),
+	})
+	if err != nil {
+		t.Fatalf("AdvanceAfterBatch(seed) error = %v", err)
+	}
+	if !result.Advanced {
+		t.Fatalf("AdvanceAfterBatch(seed) Advanced = false, want true")
+	}
+	return testSeededStreamState{Stream: stream, Cursor: cursor, Quarantines: quarantines, Metadata: metadata}
+}
+
+func assertTestStreamState(t *testing.T, ctx context.Context, store Store, want testSeededStreamState) {
+	t.Helper()
+	got, err := store.LoadStreamStatus(ctx, want.Stream)
+	if err != nil {
+		t.Fatalf("LoadStreamStatus(%#v) error = %v", want.Stream, err)
+	}
+	if got.Cursor == nil {
+		t.Fatalf("cursor for %#v = nil, want %#v", want.Stream, want.Cursor)
+	}
+	assertTestCursorEqual(t, *got.Cursor, want.Cursor)
+	assertTestQuarantinesEqual(t, got.Quarantines, want.Quarantines)
+	assertTestMetadataEqual(t, got.Metadata, want.Metadata)
+}
+
+func assertTestQuarantinesEqual(t *testing.T, got, want []QuarantineRecord) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("quarantines = %#v, want %#v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("quarantine[%d] = %#v, want %#v", i, got[i], want[i])
+		}
 	}
 }
 

@@ -428,7 +428,20 @@ func (s *SQLiteStore) ResetCursor(ctx context.Context, stream SourceStream) erro
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return ErrNotImplemented
+	if err := validateStream(stream); err != nil {
+		return err
+	}
+	db, err := s.open(ctx)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	_, err = db.ExecContext(ctx, `
+		DELETE FROM watermark_cursors
+		WHERE source_system = ? AND source_account = ? AND source_stream_id = ?
+	`, stream.SourceSystem, stream.SourceAccount, stream.SourceStreamID)
+	return err
 }
 
 // PurgeStream deletes cursor, quarantine, and run metadata records for one
@@ -437,7 +450,31 @@ func (s *SQLiteStore) PurgeStream(ctx context.Context, stream SourceStream) erro
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return ErrNotImplemented
+	if err := validateStream(stream); err != nil {
+		return err
+	}
+	db, err := s.open(ctx)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	for _, statement := range []string{
+		`DELETE FROM watermark_cursors WHERE source_system = ? AND source_account = ? AND source_stream_id = ?`,
+		`DELETE FROM watermark_quarantines WHERE source_system = ? AND source_account = ? AND source_stream_id = ?`,
+		`DELETE FROM watermark_run_metadata WHERE source_system = ? AND source_account = ? AND source_stream_id = ?`,
+	} {
+		if _, err := tx.ExecContext(ctx, statement, stream.SourceSystem, stream.SourceAccount, stream.SourceStreamID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // Restart returns a new store instance rooted at the same app data directory.
