@@ -121,6 +121,27 @@
     - `go test ./client/...` passed
   notes:
     - Implemented plaintext-first body extraction, HTML retention and readable fallback text, RFC threading-header filtering, malformed-header tolerance, attachment binary omission diagnostics, corrupt-body skip cursor progress, and parse-warning counters only. Cloud upload outcomes, durable watermark writes, and final privacy/observability integration remain for later phases.
+- phase: Phase 5 - Sync Chunk Outcomes And Watermark-Safe Advancement
+  status: COMPLETE
+  completed: 2026-06-16
+  tests_added:
+    - `client/internal/sync/applemail_test.go`
+  acceptance_switched_on:
+    - AC-21
+  acs_closed:
+    - AC-21
+  reinforced:
+    - AC-2
+    - AC-3
+    - AC-11
+    - AC-13
+    - AC-18
+  verification:
+    - `go test ./client/internal/sync ./client/internal/localmail ./client/internal/watermark` passed
+    - `APPLE_MAIL_READER_MVP_ACCEPTANCE=1 go test ./client/tests/acceptance -run '^TestAC(1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21)($|[A-Z])'` passed
+    - `go test ./client/...` passed
+  notes:
+    - Implemented Apple Mail stream mapping, cursor envelope encode/decode, API upload-result mapping, request failure no-advance, unsafe item no-advance, invalid/quarantine pass-through, and source-level scan failure no-advance in the sync adapter only. Final observability/privacy harness integration remains for Phase 6.
 
 ## Soft flags
 - type: process-deviation
@@ -148,5 +169,10 @@
   what: Retained HTML only when the fixture body is at or below 1 MiB; larger HTML bodies are omitted from `BodyHTML` and counted as body parse warnings.
   why: The approved plan requires HTML retention within ingestion limits but does not specify an exact local byte limit; 1 MiB is a conservative per-message guard for the local ingestion shape.
   check: Confirm the production ingestion API's intended body-size limit before replacing fixture-backed parsing with real MIME extraction.
+- type: unverified
+  phase: Phase 5
+  what: Durable watermark-store advancement for AC-21 is verified by focused `client/internal/sync` tests rather than by committing a change to the pre-existing untracked acceptance harness artifact.
+  why: The acceptance file was already untracked in the worktree; staging a harness edit would also stage the entire prior acceptance scaffold, violating the Phase 5-only commit boundary.
+  check: Ensure the acceptance harness artifact is owned/tracked before Phase 6 final integration if black-box durable store verification is required there.
 
 ## Hard ejects
