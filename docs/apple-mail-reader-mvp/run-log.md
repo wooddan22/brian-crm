@@ -44,6 +44,33 @@
     - `go test ./client/...` passed
   notes:
     - Implemented only the reader compatibility/access gate. Supported-store extraction still returns the scaffold sentinel for later phases.
+- phase: Phase 2 - Mailbox Streams, Cursors, And Bounded Scan Planning
+  status: COMPLETE
+  completed: 2026-06-16
+  tests_added:
+    - `client/internal/localmail/applemail_test.go`
+  acceptance_switched_on:
+    - AC-11
+    - AC-12
+    - AC-13
+    - AC-14
+    - AC-16
+    - AC-20
+  acs_closed:
+    - AC-11
+    - AC-12
+    - AC-13
+    - AC-14
+    - AC-16
+    - AC-20
+  partial:
+    - AC-22 scanned/emitted/skipped counts
+  verification:
+    - `go test ./client/internal/localmail` passed
+    - `APPLE_MAIL_READER_MVP_ACCEPTANCE=1 go test ./client/tests/acceptance -run '^TestAC(1|2|3|11|12|13|14|16|18|19|20)($|[A-Z])'` passed
+    - `go test ./client/...` passed
+  notes:
+    - Implemented bounded scan planning only. Body extraction, RFC header parsing, dedupe, sync chunk outcomes, durable watermark writes, and final observability/privacy surfaces remain for later phases.
 
 ## Soft flags
 - type: process-deviation

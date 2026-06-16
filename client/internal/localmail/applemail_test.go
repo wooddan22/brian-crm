@@ -3,6 +3,7 @@ package localmail
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -141,4 +142,167 @@ func TestAppleMailDiagnosticSanitizer(t *testing.T) {
 	if !strings.Contains(got, "schema column missing") {
 		t.Fatalf("sanitized diagnostics = %q, want non-sensitive schema diagnostic retained", got)
 	}
+}
+
+func TestAppleMailCompoundCursorFiltering(t *testing.T) {
+	cursorTime := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
+	result, err := AppleMailReader{}.Scan(context.Background(), AppleMailScanRequest{
+		Store: AppleMailStore{Layout: "macos15-sequoia", Messages: []AppleMailRecord{
+			appleMailTestRecord(99, "inbox", "before-row", cursorTime.Add(time.Hour)),
+			appleMailTestRecord(100, "inbox", "before-tie", cursorTime),
+			appleMailTestRecord(100, "inbox", "zz-after-tie", cursorTime),
+			appleMailTestRecord(101, "inbox", "after-row", cursorTime.Add(-time.Hour)),
+			appleMailTestRecord(999, "sent", "other-mailbox", cursorTime.Add(time.Hour)),
+		}},
+		MailboxID: "inbox",
+		Cursor: &AppleMailCursor{
+			MailboxID:             "inbox",
+			HighestRowID:          100,
+			LastSourceTimestamp:   cursorTime,
+			TieBreakerMessageID:   "before-tie",
+			IncludesCompoundParts: true,
+		},
+		BatchSize: 100,
+	})
+	if err != nil {
+		t.Fatalf("Scan() error = %v", err)
+	}
+	if got, want := strings.Join(appleMailMessageIDs(result.Messages), ","), "zz-after-tie,after-row"; got != want {
+		t.Fatalf("emitted IDs = %q, want %q", got, want)
+	}
+	if result.CursorProposal.HighestRowID != 101 || result.CursorProposal.TieBreakerMessageID != "after-row" {
+		t.Fatalf("CursorProposal = %#v, want final emitted cursor", result.CursorProposal)
+	}
+}
+
+func TestAppleMailFirstRunLookbackBoundaryAndMaximum(t *testing.T) {
+	now := time.Date(2026, 6, 16, 12, 0, 0, 0, time.UTC)
+	boundary := now.AddDate(0, 0, -30)
+	result, err := AppleMailReader{}.Scan(context.Background(), AppleMailScanRequest{
+		Store: AppleMailStore{Layout: "macos14-sonoma", Now: now, Messages: []AppleMailRecord{
+			appleMailTestRecord(1, "inbox", "before-boundary", boundary.Add(-time.Nanosecond)),
+			appleMailTestRecord(2, "inbox", "at-boundary", boundary),
+			appleMailTestRecord(3, "inbox", "after-boundary", boundary.Add(time.Nanosecond)),
+		}},
+		InitialLookbackDays: 30,
+		BatchSize:           100,
+	})
+	if err != nil {
+		t.Fatalf("Scan() error = %v", err)
+	}
+	if got, want := strings.Join(appleMailMessageIDs(result.Messages), ","), "at-boundary,after-boundary"; got != want {
+		t.Fatalf("emitted IDs = %q, want %q", got, want)
+	}
+	if !result.InitializedFromBoundary.Equal(boundary) {
+		t.Fatalf("InitializedFromBoundary = %s, want %s", result.InitializedFromBoundary, boundary)
+	}
+
+	tooLarge, err := AppleMailReader{}.Scan(context.Background(), AppleMailScanRequest{
+		Store:               AppleMailStore{Layout: "macos14-sonoma", Now: now},
+		InitialLookbackDays: 31,
+	})
+	if !errors.Is(err, ErrAppleMailLookbackTooLarge) {
+		t.Fatalf("Scan() error = %v, want lookback sentinel", err)
+	}
+	if tooLarge.WatermarkAdvanced {
+		t.Fatalf("WatermarkAdvanced = true, want false")
+	}
+}
+
+func TestAppleMailMailboxRoleFiltering(t *testing.T) {
+	result, err := AppleMailReader{}.Scan(context.Background(), AppleMailScanRequest{
+		Store: AppleMailStore{
+			Layout: "macos15-sequoia",
+			Mailboxes: []AppleMailMailbox{
+				{ID: "inbox", Role: "inbox"},
+				{ID: "sent", Role: "sent"},
+				{ID: "archive", Role: "archive"},
+				{ID: "custom", Role: "custom"},
+				{ID: "trash", Role: "trash"},
+				{ID: "junk", Role: "junk"},
+				{ID: "spam", Role: "spam"},
+				{ID: "drafts", Role: "drafts"},
+			},
+		},
+		BatchSize: 100,
+	})
+	if err != nil {
+		t.Fatalf("Scan() error = %v", err)
+	}
+	if got, want := strings.Join(result.ScannedMailboxIDs, ","), "archive,custom,inbox,sent"; got != want {
+		t.Fatalf("ScannedMailboxIDs = %q, want %q", got, want)
+	}
+}
+
+func TestAppleMailStableUpperBoundIgnoresScanMutations(t *testing.T) {
+	result, err := AppleMailReader{}.Scan(context.Background(), AppleMailScanRequest{
+		Store: AppleMailStore{
+			Layout:                  "macos14-sonoma",
+			Messages:                []AppleMailRecord{appleMailTestRecord(401, "inbox", "before-upper-bound", time.Now().UTC())},
+			MessagesAddedDuringScan: []AppleMailRecord{appleMailTestRecord(402, "inbox", "after-upper-bound", time.Now().UTC())},
+		},
+		BatchSize: 100,
+	})
+	if err != nil {
+		t.Fatalf("Scan() error = %v", err)
+	}
+	if result.UpperBoundRowID != 401 {
+		t.Fatalf("UpperBoundRowID = %d, want 401", result.UpperBoundRowID)
+	}
+	if got, want := strings.Join(appleMailMessageIDs(result.Messages), ","), "before-upper-bound"; got != want {
+		t.Fatalf("emitted IDs = %q, want %q", got, want)
+	}
+}
+
+func TestAppleMailDeterministicChunkingAndPeakBuffer(t *testing.T) {
+	messages := make([]AppleMailRecord, 0, 205)
+	for rowID := int64(205); rowID >= 1; rowID-- {
+		messages = append(messages, appleMailTestRecord(rowID, "inbox", fmt.Sprintf("message-%03d", rowID), time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC).Add(time.Duration(rowID)*time.Minute)))
+	}
+	result, err := AppleMailReader{}.Scan(context.Background(), AppleMailScanRequest{
+		Store:     AppleMailStore{Layout: "macos15-sequoia", Messages: messages},
+		BatchSize: 100,
+	})
+	if err != nil {
+		t.Fatalf("Scan() error = %v", err)
+	}
+	if len(result.Chunks) != 3 {
+		t.Fatalf("chunk count = %d, want 3", len(result.Chunks))
+	}
+	for idx, chunk := range result.Chunks {
+		if len(chunk) > 100 {
+			t.Fatalf("chunk %d length = %d, want <= 100", idx, len(chunk))
+		}
+	}
+	if result.PeakBufferedMessages > 100 {
+		t.Fatalf("PeakBufferedMessages = %d, want <= 100", result.PeakBufferedMessages)
+	}
+	if result.LoadedFullMailboxBeforeEmit {
+		t.Fatalf("LoadedFullMailboxBeforeEmit = true, want false")
+	}
+	if got, want := result.Messages[0].SourceMessageID, "message-001"; got != want {
+		t.Fatalf("first emitted message = %q, want deterministic row order %q", got, want)
+	}
+}
+
+func appleMailTestRecord(rowID int64, mailbox, sourceMessageID string, occurredAt time.Time) AppleMailRecord {
+	return AppleMailRecord{
+		RowID:           rowID,
+		SourceAccount:   "work@example.test",
+		SourceMailbox:   mailbox,
+		SourceMessageID: sourceMessageID,
+		OccurredAt:      occurredAt,
+		Subject:         "subject",
+		From:            Address{Email: "customer@example.test"},
+		To:              []Address{{Email: "work@example.test"}},
+		BodyText:        "body",
+	}
+}
+
+func appleMailMessageIDs(messages []Message) []string {
+	ids := make([]string, 0, len(messages))
+	for _, message := range messages {
+		ids = append(ids, message.SourceMessageID)
+	}
+	return ids
 }

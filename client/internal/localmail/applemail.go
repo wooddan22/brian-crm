@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -13,15 +14,19 @@ var ErrAppleMailReaderNotImplemented = errors.New("apple mail reader scaffold no
 var ErrAppleMailUnsupportedStore = errors.New("apple mail unsupported store")
 var ErrAppleMailPermissionDenied = errors.New("apple mail permission denied")
 var ErrAppleMailLockedOrBusy = errors.New("apple mail locked or busy")
+var ErrAppleMailLookbackTooLarge = errors.New("apple mail initial lookback exceeds 30 days")
 
 const (
 	AppleMailStatusSupported        = "supported"
 	AppleMailStatusUnsupportedStore = "unsupported_store"
 	AppleMailStatusPermissionDenied = "permission_denied"
 	AppleMailStatusLockedOrBusy     = "locked_or_busy"
+	AppleMailStatusInvalidLookback  = "invalid_lookback"
 
 	appleMailBusyRetryAttempts = 3
 	appleMailBusyTimeout       = 250 * time.Millisecond
+	appleMailMaxBatchSize      = 100
+	appleMailMaxLookbackDays   = 30
 )
 
 var (
@@ -100,7 +105,75 @@ func (AppleMailReader) Scan(ctx context.Context, request AppleMailScanRequest) (
 		result.BusyTimeout = appleMailBusyTimeout
 		return result, AppleMailSourceError{Kind: AppleMailStatusLockedOrBusy, Err: ErrAppleMailLockedOrBusy}
 	}
-	return result, ErrAppleMailReaderNotImplemented
+	if request.InitialLookbackDays > appleMailMaxLookbackDays {
+		result.Recoverable = true
+		result.ErrorKind = AppleMailStatusInvalidLookback
+		return result, AppleMailSourceError{Kind: AppleMailStatusInvalidLookback, Err: ErrAppleMailLookbackTooLarge}
+	}
+
+	batchSize := boundedAppleMailBatchSize(request.BatchSize)
+	scanBoundary := appleMailLookbackBoundary(request)
+	if !scanBoundary.IsZero() {
+		result.InitializedFromBoundary = scanBoundary
+		result.CursorProposal.LastSourceTimestamp = scanBoundary
+		result.CursorProposal.IncludesCompoundParts = true
+	}
+	result.UpperBoundRowID = appleMailUpperBoundRowID(request.Store.Messages)
+	allowedMailboxes := appleMailIncludedMailboxSet(request.Store.Mailboxes, request.Store.Messages, request.MailboxID)
+	result.ScannedMailboxIDs = appleMailIncludedMailboxIDs(request.Store.Mailboxes, request.Store.Messages, request.MailboxID)
+
+	records := append([]AppleMailRecord(nil), request.Store.Messages...)
+	sort.SliceStable(records, func(i, j int) bool {
+		return compareAppleMailRecords(records[i], records[j]) < 0
+	})
+
+	currentChunk := make([]Message, 0, batchSize)
+	flushChunk := func() {
+		if len(currentChunk) == 0 {
+			return
+		}
+		chunk := append([]Message(nil), currentChunk...)
+		result.Chunks = append(result.Chunks, chunk)
+		currentChunk = currentChunk[:0]
+	}
+
+	for _, record := range records {
+		if !appleMailRecordInMailboxSet(record, allowedMailboxes, request.MailboxID) {
+			continue
+		}
+		if record.RowID > result.UpperBoundRowID {
+			continue
+		}
+		if !scanBoundary.IsZero() && record.OccurredAt.Before(scanBoundary) {
+			continue
+		}
+		if request.Cursor != nil && !appleMailRecordAfterCursor(record, *request.Cursor) {
+			continue
+		}
+
+		result.Metadata.Scanned++
+		if record.CorruptBody {
+			result.Metadata.Skipped++
+			continue
+		}
+
+		message := appleMailRecordToMessage(record)
+		result.Messages = append(result.Messages, message)
+		currentChunk = append(currentChunk, message)
+		if len(currentChunk) > result.PeakBufferedMessages {
+			result.PeakBufferedMessages = len(currentChunk)
+		}
+		result.Metadata.Emitted++
+		result.CursorProposal = appleMailCursorForRecord(record)
+		if len(currentChunk) == batchSize {
+			flushChunk()
+		}
+	}
+	flushChunk()
+	if result.CursorProposal.MailboxID == "" && request.Cursor != nil {
+		result.CursorProposal = *request.Cursor
+	}
+	return result, nil
 }
 
 // OpenTrace reports the access mode the reader would use for SQLite and message
@@ -154,6 +227,184 @@ func isSupportedAppleMailLayout(layout string) bool {
 	default:
 		return false
 	}
+}
+
+func boundedAppleMailBatchSize(requested int) int {
+	if requested <= 0 || requested > appleMailMaxBatchSize {
+		return appleMailMaxBatchSize
+	}
+	return requested
+}
+
+func appleMailLookbackBoundary(request AppleMailScanRequest) time.Time {
+	if request.Cursor != nil || request.InitialLookbackDays <= 0 {
+		return time.Time{}
+	}
+	now := request.Store.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	return now.AddDate(0, 0, -request.InitialLookbackDays)
+}
+
+func appleMailUpperBoundRowID(records []AppleMailRecord) int64 {
+	var upperBound int64
+	for _, record := range records {
+		if record.RowID > upperBound {
+			upperBound = record.RowID
+		}
+	}
+	return upperBound
+}
+
+func appleMailIncludedMailboxSet(mailboxes []AppleMailMailbox, records []AppleMailRecord, requested string) map[string]struct{} {
+	ids := make(map[string]struct{})
+	requested = strings.TrimSpace(requested)
+	if requested != "" {
+		ids[requested] = struct{}{}
+		return ids
+	}
+	if len(mailboxes) > 0 {
+		for _, mailbox := range mailboxes {
+			id := strings.TrimSpace(mailbox.ID)
+			if id == "" || appleMailMailboxExcluded(mailbox) {
+				continue
+			}
+			ids[id] = struct{}{}
+		}
+		return ids
+	}
+	for _, record := range records {
+		id := strings.TrimSpace(record.SourceMailbox)
+		if id != "" {
+			ids[id] = struct{}{}
+		}
+	}
+	return ids
+}
+
+func appleMailIncludedMailboxIDs(mailboxes []AppleMailMailbox, records []AppleMailRecord, requested string) []string {
+	set := appleMailIncludedMailboxSet(mailboxes, records, requested)
+	ids := make([]string, 0, len(set))
+	for id := range set {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func appleMailMailboxExcluded(mailbox AppleMailMailbox) bool {
+	role := strings.ToLower(strings.TrimSpace(mailbox.Role))
+	if role == "" {
+		role = strings.ToLower(strings.TrimSpace(mailbox.ID))
+	}
+	switch role {
+	case "trash", "junk", "spam", "draft", "drafts":
+		return true
+	default:
+		return false
+	}
+}
+
+func appleMailRecordInMailboxSet(record AppleMailRecord, allowed map[string]struct{}, requested string) bool {
+	mailboxID := strings.TrimSpace(record.SourceMailbox)
+	if strings.TrimSpace(requested) != "" {
+		return mailboxID == strings.TrimSpace(requested)
+	}
+	if len(allowed) == 0 {
+		return true
+	}
+	_, ok := allowed[mailboxID]
+	return ok
+}
+
+func appleMailRecordAfterCursor(record AppleMailRecord, cursor AppleMailCursor) bool {
+	if cursor.MailboxID != "" && record.SourceMailbox != cursor.MailboxID {
+		return true
+	}
+	if record.RowID != cursor.HighestRowID {
+		return record.RowID > cursor.HighestRowID
+	}
+	if !record.OccurredAt.Equal(cursor.LastSourceTimestamp) {
+		return record.OccurredAt.After(cursor.LastSourceTimestamp)
+	}
+	return record.SourceMessageID > cursor.TieBreakerMessageID
+}
+
+func appleMailCursorForRecord(record AppleMailRecord) AppleMailCursor {
+	return AppleMailCursor{
+		MailboxID:             record.SourceMailbox,
+		HighestRowID:          record.RowID,
+		LastSourceTimestamp:   record.OccurredAt,
+		TieBreakerMessageID:   record.SourceMessageID,
+		IncludesCompoundParts: true,
+	}
+}
+
+func compareAppleMailRecords(left, right AppleMailRecord) int {
+	if left.SourceMailbox != right.SourceMailbox {
+		if left.SourceMailbox < right.SourceMailbox {
+			return -1
+		}
+		return 1
+	}
+	if left.RowID != right.RowID {
+		if left.RowID < right.RowID {
+			return -1
+		}
+		return 1
+	}
+	if !left.OccurredAt.Equal(right.OccurredAt) {
+		if left.OccurredAt.Before(right.OccurredAt) {
+			return -1
+		}
+		return 1
+	}
+	if left.SourceMessageID < right.SourceMessageID {
+		return -1
+	}
+	if left.SourceMessageID > right.SourceMessageID {
+		return 1
+	}
+	return 0
+}
+
+func appleMailRecordToMessage(record AppleMailRecord) Message {
+	sourceOccurredAt := ""
+	if !record.OccurredAt.IsZero() {
+		sourceOccurredAt = record.OccurredAt.UTC().Format(time.RFC3339Nano)
+	}
+	return Message{
+		ClientMessageID:  strings.Join([]string{"apple_mail", record.SourceAccount, record.SourceMessageID}, ":"),
+		SourceSystem:     "apple_mail",
+		SourceAccount:    record.SourceAccount,
+		SourceMailbox:    record.SourceMailbox,
+		SourceMessageID:  record.SourceMessageID,
+		SourceThreadID:   record.SourceThreadID,
+		SourceKind:       "email",
+		Direction:        "inbound",
+		Subject:          record.Subject,
+		From:             record.From,
+		To:               append([]Address(nil), record.To...),
+		CC:               append([]Address(nil), record.CC...),
+		BCC:              append([]Address(nil), record.BCC...),
+		BodyText:         record.BodyText,
+		BodyHTML:         record.BodyHTML,
+		RawHeaders:       cloneAppleMailHeaders(record.RawHeaders),
+		SourceOccurredAt: sourceOccurredAt,
+		SourceTimestamp:  sourceOccurredAt,
+	}
+}
+
+func cloneAppleMailHeaders(headers map[string]string) map[string]string {
+	if len(headers) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(headers))
+	for key, value := range headers {
+		out[key] = value
+	}
+	return out
 }
 
 func sanitizeAppleMailDiagnostics(inputs []string) []string {
