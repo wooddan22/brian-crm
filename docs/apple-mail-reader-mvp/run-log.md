@@ -71,6 +71,28 @@
     - `go test ./client/...` passed
   notes:
     - Implemented bounded scan planning only. Body extraction, RFC header parsing, dedupe, sync chunk outcomes, durable watermark writes, and final observability/privacy surfaces remain for later phases.
+- phase: Phase 3 - Identity, Metadata, Direction, And Mailbox Dedupe
+  status: COMPLETE
+  completed: 2026-06-16
+  tests_added:
+    - `client/internal/localmail/applemail_test.go`
+  acceptance_switched_on:
+    - AC-4
+    - AC-15
+    - AC-17
+  acs_closed:
+    - AC-4
+    - AC-15
+    - AC-17
+  partial:
+    - AC-5 metadata complete; body requirement remains for Phase 4
+    - AC-23 ambiguous-direction diagnostics sanitized; final privacy sweep remains for Phase 6
+  verification:
+    - `go test ./client/internal/localmail` passed
+    - `APPLE_MAIL_READER_MVP_ACCEPTANCE=1 go test ./client/tests/acceptance -run '^TestAC(1|2|3|4|11|12|13|14|15|16|17|18|19|20)($|[A-Z])'` passed
+    - `go test ./client/...` passed
+  notes:
+    - Implemented identity normalization, participant/timestamp metadata, direction inference, ambiguous-direction diagnostics, and duplicate mailbox dedupe only. MIME body extraction, RFC threading header filtering, sync chunk outcomes, and durable watermark writes remain for later phases.
 
 ## Soft flags
 - type: process-deviation
@@ -88,5 +110,10 @@
   what: Used an anchored acceptance-test regex for AC-1, AC-2, AC-3, AC-18, and AC-19 verification.
   why: The literal requested `TestAC(1|2|3|18|19)` Go regexp also selects out-of-phase tests such as AC-10 through AC-17 and AC-20 through AC-23.
   check: Confirm future phase commands should use anchored AC regexes when selecting numeric AC IDs.
+- type: interpretation
+  phase: Phase 3
+  what: Preferred duplicate mailbox appearances by role priority `sent/outbox`, then `inbox`, then `archive/all`, then other non-excluded mailboxes with lexical/row tie breakers.
+  why: The approved requirements require deterministic preferred-mailbox selection but leave the exact preference order open; this order preserves strong direction-signal mailboxes before neutral containers.
+  check: Confirm this preferred-mailbox priority is acceptable for production Apple Mail duplicate appearances.
 
 ## Hard ejects

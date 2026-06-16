@@ -285,6 +285,216 @@ func TestAppleMailDeterministicChunkingAndPeakBuffer(t *testing.T) {
 	}
 }
 
+func TestAppleMailNormalizerRequiredIdentityFields(t *testing.T) {
+	occurredAt := time.Date(2026, 6, 15, 12, 30, 0, 0, time.UTC)
+	result, err := AppleMailReader{}.Scan(context.Background(), AppleMailScanRequest{
+		Store: AppleMailStore{Layout: "macos15-sequoia", Messages: []AppleMailRecord{{
+			RowID:           901,
+			SourceAccount:   " work@example.test ",
+			SourceMailbox:   "inbox",
+			SourceMessageID: "apple-row-901",
+			SourceThreadID:  "thread-901",
+			OccurredAt:      occurredAt,
+			From:            Address{Email: "customer@example.test"},
+			To:              []Address{{Email: "work@example.test"}},
+			BodyText:        "body",
+		}}},
+		BatchSize: 100,
+	})
+	if err != nil {
+		t.Fatalf("Scan() error = %v", err)
+	}
+	message := onlyAppleMailTestMessage(t, result.Messages)
+	if message.SourceSystem != "apple_mail" || message.SourceKind != "email" {
+		t.Fatalf("message source = %#v, want apple_mail email", message)
+	}
+	if got, want := message.ClientMessageID, "apple_mail:work@example.test:apple-row-901"; got != want {
+		t.Fatalf("ClientMessageID = %q, want %q", got, want)
+	}
+	if message.SourceAccount != "work@example.test" || message.SourceMailbox != "inbox" || message.SourceMessageID != "apple-row-901" || message.SourceThreadID != "thread-901" {
+		t.Fatalf("identity fields = %#v, want source account/mailbox/message/thread", message)
+	}
+	if message.SourceOccurredAt == "" || message.SourceTimestamp != message.SourceOccurredAt {
+		t.Fatalf("timestamp fields = %#v, want source occurrence timestamp mirrored", message)
+	}
+}
+
+func TestAppleMailNormalizerParticipantsTimestampAndSubjectDefaults(t *testing.T) {
+	occurredAt := time.Date(2026, 6, 15, 14, 45, 0, 0, time.UTC)
+	result, err := AppleMailReader{}.Scan(context.Background(), AppleMailScanRequest{
+		Store: AppleMailStore{Layout: "macos14-sonoma", Messages: []AppleMailRecord{{
+			RowID:           902,
+			SourceAccount:   "work@example.test",
+			SourceMailbox:   "inbox",
+			SourceMessageID: "apple-row-902",
+			OccurredAt:      occurredAt,
+			From:            Address{Email: "Customer@Example.Test", DisplayName: "Customer"},
+			To:              []Address{{Email: "work@example.test"}},
+			CC:              []Address{{Email: "cc@example.test"}},
+			BCC:             []Address{{Email: "hidden@example.test"}, {Email: "WORK@example.test"}},
+			BodyText:        "body",
+		}}},
+		BatchSize: 100,
+	})
+	if err != nil {
+		t.Fatalf("Scan() error = %v", err)
+	}
+	message := onlyAppleMailTestMessage(t, result.Messages)
+	if message.Subject != "" {
+		t.Fatalf("Subject = %q, want empty default", message.Subject)
+	}
+	if message.From.Email != "Customer@Example.Test" || len(message.To) != 1 || len(message.CC) != 1 || len(message.BCC) != 2 {
+		t.Fatalf("participants = %#v, want from/to/cc/bcc preserved", message)
+	}
+	if got, want := strings.Join(message.ParticipantHandles, ","), "cc@example.test,customer@example.test,hidden@example.test,work@example.test"; got != want {
+		t.Fatalf("ParticipantHandles = %q, want %q", got, want)
+	}
+	if message.SourceOccurredAt != occurredAt.Format(time.RFC3339Nano) {
+		t.Fatalf("SourceOccurredAt = %q, want %q", message.SourceOccurredAt, occurredAt.Format(time.RFC3339Nano))
+	}
+	if message.ReceivedAt == nil || !message.ReceivedAt.Equal(occurredAt) || message.SentAt != nil {
+		t.Fatalf("SentAt/ReceivedAt = %v/%v, want inbound received timestamp", message.SentAt, message.ReceivedAt)
+	}
+}
+
+func TestAppleMailDirectionUsesSourceIdentityAndAliasesBeforeMailboxRole(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		from       string
+		mailbox    string
+		role       string
+		identities []string
+	}{
+		{name: "source account", from: "work@example.test", mailbox: "inbox", role: "inbox"},
+		{name: "configured alias", from: "alias@example.test", mailbox: "archive", role: "archive", identities: []string{"alias@example.test"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			record := appleMailTestRecord(903, tt.mailbox, "identity-"+tt.name, time.Date(2026, 6, 15, 15, 0, 0, 0, time.UTC))
+			record.From = Address{Email: tt.from}
+			result, err := AppleMailReader{}.Scan(context.Background(), AppleMailScanRequest{
+				Store: AppleMailStore{
+					Layout:    "macos15-sequoia",
+					Mailboxes: []AppleMailMailbox{{ID: tt.mailbox, Role: tt.role}},
+					Messages:  []AppleMailRecord{record},
+				},
+				AccountIdentities: tt.identities,
+				BatchSize:         100,
+			})
+			if err != nil {
+				t.Fatalf("Scan() error = %v", err)
+			}
+			message := onlyAppleMailTestMessage(t, result.Messages)
+			if message.Direction != "outbound" {
+				t.Fatalf("Direction = %q, want outbound", message.Direction)
+			}
+			if message.SentAt == nil || message.ReceivedAt != nil {
+				t.Fatalf("SentAt/ReceivedAt = %v/%v, want outbound sent timestamp", message.SentAt, message.ReceivedAt)
+			}
+			if len(result.Diagnostics) != 0 {
+				t.Fatalf("Diagnostics = %#v, want none for identity-derived direction", result.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestAppleMailDirectionMailboxRoleFallbacks(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		mailbox string
+		role    string
+		want    string
+	}{
+		{name: "sent role", mailbox: "mailbox-a", role: "sent", want: "outbound"},
+		{name: "inbox role", mailbox: "mailbox-b", role: "inbox", want: "inbound"},
+		{name: "sent mailbox id", mailbox: "sent", want: "outbound"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			record := appleMailTestRecord(904, tt.mailbox, "role-"+tt.name, time.Date(2026, 6, 15, 15, 5, 0, 0, time.UTC))
+			record.From = Address{Email: "other@example.test"}
+			result, err := AppleMailReader{}.Scan(context.Background(), AppleMailScanRequest{
+				Store: AppleMailStore{
+					Layout:    "macos14-sonoma",
+					Mailboxes: []AppleMailMailbox{{ID: tt.mailbox, Role: tt.role}},
+					Messages:  []AppleMailRecord{record},
+				},
+				BatchSize: 100,
+			})
+			if err != nil {
+				t.Fatalf("Scan() error = %v", err)
+			}
+			if got := onlyAppleMailTestMessage(t, result.Messages).Direction; got != tt.want {
+				t.Fatalf("Direction = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestAppleMailAmbiguousDirectionDefaultsInboundWithSanitizedDiagnostic(t *testing.T) {
+	record := appleMailTestRecord(905, "custom", "ambiguous-direction", time.Date(2026, 6, 15, 15, 10, 0, 0, time.UTC))
+	record.From = Address{Email: "unknown@example.test"}
+	result, err := AppleMailReader{}.Scan(context.Background(), AppleMailScanRequest{
+		Store: AppleMailStore{
+			Layout:    "macos15-sequoia",
+			Mailboxes: []AppleMailMailbox{{ID: "custom", Role: "custom"}},
+			Messages:  []AppleMailRecord{record},
+		},
+		BatchSize: 100,
+	})
+	if err != nil {
+		t.Fatalf("Scan() error = %v", err)
+	}
+	if got := onlyAppleMailTestMessage(t, result.Messages).Direction; got != "inbound" {
+		t.Fatalf("Direction = %q, want inbound", got)
+	}
+	if len(result.Diagnostics) != 1 {
+		t.Fatalf("Diagnostics = %#v, want one ambiguous-direction diagnostic", result.Diagnostics)
+	}
+	forbidden := []string{"unknown@example.test", "ambiguous-direction", "Message-ID:", "Bearer ", "PAIR-"}
+	for _, value := range forbidden {
+		if strings.Contains(result.Diagnostics[0], value) {
+			t.Fatalf("diagnostic %q leaked forbidden value %q", result.Diagnostics[0], value)
+		}
+	}
+}
+
+func TestAppleMailDuplicateSourceIdentityPreferredMailboxIsStable(t *testing.T) {
+	store := AppleMailStore{
+		Layout: "macos15-sequoia",
+		Mailboxes: []AppleMailMailbox{
+			{ID: "archive", Role: "archive"},
+			{ID: "inbox", Role: "inbox"},
+			{ID: "sent", Role: "sent"},
+		},
+		Messages: []AppleMailRecord{
+			appleMailTestRecord(910, "archive", "same-source", time.Date(2026, 6, 15, 15, 15, 0, 0, time.UTC)),
+			appleMailTestRecord(911, "inbox", "same-source", time.Date(2026, 6, 15, 15, 16, 0, 0, time.UTC)),
+			appleMailTestRecord(912, "archive", "archive-only", time.Date(2026, 6, 15, 15, 17, 0, 0, time.UTC)),
+			appleMailTestRecord(913, "archive", "sent-preferred", time.Date(2026, 6, 15, 15, 18, 0, 0, time.UTC)),
+			appleMailTestRecord(914, "sent", "sent-preferred", time.Date(2026, 6, 15, 15, 19, 0, 0, time.UTC)),
+		},
+	}
+
+	first, err := AppleMailReader{}.Scan(context.Background(), AppleMailScanRequest{Store: store, BatchSize: 100})
+	if err != nil {
+		t.Fatalf("first Scan() error = %v", err)
+	}
+	second, err := AppleMailReader{}.Scan(context.Background(), AppleMailScanRequest{Store: store, BatchSize: 100})
+	if err != nil {
+		t.Fatalf("second Scan() error = %v", err)
+	}
+	if got, want := strings.Join(appleMailMessageIDs(first.Messages), ","), "archive-only,same-source,sent-preferred"; got != want {
+		t.Fatalf("emitted IDs = %q, want %q", got, want)
+	}
+	for _, result := range []AppleMailScanResult{first, second} {
+		if got := appleMailMailboxForMessageID(t, result.Messages, "same-source"); got != "inbox" {
+			t.Fatalf("same-source mailbox = %q, want preferred inbox", got)
+		}
+		if got := appleMailMailboxForMessageID(t, result.Messages, "sent-preferred"); got != "sent" {
+			t.Fatalf("sent-preferred mailbox = %q, want preferred sent", got)
+		}
+	}
+}
+
 func appleMailTestRecord(rowID int64, mailbox, sourceMessageID string, occurredAt time.Time) AppleMailRecord {
 	return AppleMailRecord{
 		RowID:           rowID,
@@ -299,10 +509,29 @@ func appleMailTestRecord(rowID int64, mailbox, sourceMessageID string, occurredA
 	}
 }
 
+func onlyAppleMailTestMessage(t *testing.T, messages []Message) Message {
+	t.Helper()
+	if len(messages) != 1 {
+		t.Fatalf("message count = %d, want exactly one: %#v", len(messages), messages)
+	}
+	return messages[0]
+}
+
 func appleMailMessageIDs(messages []Message) []string {
 	ids := make([]string, 0, len(messages))
 	for _, message := range messages {
 		ids = append(ids, message.SourceMessageID)
 	}
 	return ids
+}
+
+func appleMailMailboxForMessageID(t *testing.T, messages []Message, sourceMessageID string) string {
+	t.Helper()
+	for _, message := range messages {
+		if message.SourceMessageID == sourceMessageID {
+			return message.SourceMailbox
+		}
+	}
+	t.Fatalf("source message %q not found in %#v", sourceMessageID, messages)
+	return ""
 }

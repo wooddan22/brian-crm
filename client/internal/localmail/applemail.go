@@ -121,12 +121,18 @@ func (AppleMailReader) Scan(ctx context.Context, request AppleMailScanRequest) (
 	result.UpperBoundRowID = appleMailUpperBoundRowID(request.Store.Messages)
 	allowedMailboxes := appleMailIncludedMailboxSet(request.Store.Mailboxes, request.Store.Messages, request.MailboxID)
 	result.ScannedMailboxIDs = appleMailIncludedMailboxIDs(request.Store.Mailboxes, request.Store.Messages, request.MailboxID)
+	mailboxRoles := appleMailMailboxRoleByID(request.Store.Mailboxes)
+	normalizer := appleMailNormalizer{
+		accountIdentities: appleMailAccountIdentitySet(request.AccountIdentities),
+		mailboxRoles:      mailboxRoles,
+	}
 
 	records := append([]AppleMailRecord(nil), request.Store.Messages...)
 	sort.SliceStable(records, func(i, j int) bool {
 		return compareAppleMailRecords(records[i], records[j]) < 0
 	})
 
+	selectedRecordsBySource := make(map[string]AppleMailRecord)
 	currentChunk := make([]Message, 0, batchSize)
 	flushChunk := func() {
 		if len(currentChunk) == 0 {
@@ -157,13 +163,29 @@ func (AppleMailReader) Scan(ctx context.Context, request AppleMailScanRequest) (
 			continue
 		}
 
-		message := appleMailRecordToMessage(record)
+		key := appleMailRecordSourceIdentity(record)
+		if selected, ok := selectedRecordsBySource[key]; !ok || appleMailPreferredDuplicateRecord(record, selected, mailboxRoles) {
+			selectedRecordsBySource[key] = record
+		}
+	}
+
+	selectedRecords := make([]AppleMailRecord, 0, len(selectedRecordsBySource))
+	for _, record := range selectedRecordsBySource {
+		selectedRecords = append(selectedRecords, record)
+	}
+	sort.SliceStable(selectedRecords, func(i, j int) bool {
+		return compareAppleMailRecords(selectedRecords[i], selectedRecords[j]) < 0
+	})
+
+	for _, record := range selectedRecords {
+		message, diagnostics := appleMailRecordToMessage(record, normalizer)
 		result.Messages = append(result.Messages, message)
 		currentChunk = append(currentChunk, message)
 		if len(currentChunk) > result.PeakBufferedMessages {
 			result.PeakBufferedMessages = len(currentChunk)
 		}
 		result.Metadata.Emitted++
+		result.Diagnostics = append(result.Diagnostics, diagnostics...)
 		result.CursorProposal = appleMailCursorForRecord(record)
 		if len(currentChunk) == batchSize {
 			flushChunk()
@@ -369,31 +391,185 @@ func compareAppleMailRecords(left, right AppleMailRecord) int {
 	return 0
 }
 
-func appleMailRecordToMessage(record AppleMailRecord) Message {
+type appleMailNormalizer struct {
+	accountIdentities map[string]struct{}
+	mailboxRoles      map[string]string
+}
+
+func appleMailRecordToMessage(record AppleMailRecord, normalizer appleMailNormalizer) (Message, []string) {
+	sourceAccount := strings.TrimSpace(record.SourceAccount)
+	sourceMailbox := strings.TrimSpace(record.SourceMailbox)
+	sourceMessageID := appleMailSourceMessageID(record)
 	sourceOccurredAt := ""
+	var occurredAt *time.Time
 	if !record.OccurredAt.IsZero() {
-		sourceOccurredAt = record.OccurredAt.UTC().Format(time.RFC3339Nano)
+		normalized := record.OccurredAt.UTC()
+		sourceOccurredAt = normalized.Format(time.RFC3339Nano)
+		occurredAt = &normalized
 	}
-	return Message{
-		ClientMessageID:  strings.Join([]string{"apple_mail", record.SourceAccount, record.SourceMessageID}, ":"),
-		SourceSystem:     "apple_mail",
-		SourceAccount:    record.SourceAccount,
-		SourceMailbox:    record.SourceMailbox,
-		SourceMessageID:  record.SourceMessageID,
-		SourceThreadID:   record.SourceThreadID,
-		SourceKind:       "email",
-		Direction:        "inbound",
-		Subject:          record.Subject,
-		From:             record.From,
-		To:               append([]Address(nil), record.To...),
-		CC:               append([]Address(nil), record.CC...),
-		BCC:              append([]Address(nil), record.BCC...),
-		BodyText:         record.BodyText,
-		BodyHTML:         record.BodyHTML,
-		RawHeaders:       cloneAppleMailHeaders(record.RawHeaders),
-		SourceOccurredAt: sourceOccurredAt,
-		SourceTimestamp:  sourceOccurredAt,
+	direction, diagnostics := appleMailInferDirection(record, normalizer)
+	message := Message{
+		ClientMessageID:    strings.Join([]string{"apple_mail", sourceAccount, sourceMessageID}, ":"),
+		SourceSystem:       "apple_mail",
+		SourceAccount:      sourceAccount,
+		SourceMailbox:      sourceMailbox,
+		SourceMessageID:    sourceMessageID,
+		SourceThreadID:     record.SourceThreadID,
+		SourceKind:         "email",
+		Direction:          direction,
+		Subject:            record.Subject,
+		From:               record.From,
+		To:                 append([]Address(nil), record.To...),
+		CC:                 append([]Address(nil), record.CC...),
+		BCC:                append([]Address(nil), record.BCC...),
+		BodyText:           record.BodyText,
+		BodyHTML:           record.BodyHTML,
+		RawHeaders:         cloneAppleMailHeaders(record.RawHeaders),
+		SourceOccurredAt:   sourceOccurredAt,
+		SourceTimestamp:    sourceOccurredAt,
+		ParticipantHandles: appleMailParticipantHandles(record),
 	}
+	if occurredAt != nil {
+		if direction == "outbound" {
+			message.SentAt = occurredAt
+		} else {
+			message.ReceivedAt = occurredAt
+		}
+	}
+	return message, diagnostics
+}
+
+func appleMailRecordSourceIdentity(record AppleMailRecord) string {
+	return strings.Join([]string{strings.ToLower(strings.TrimSpace(record.SourceAccount)), appleMailSourceMessageID(record)}, "\x00")
+}
+
+func appleMailSourceMessageID(record AppleMailRecord) string {
+	sourceMessageID := strings.TrimSpace(record.SourceMessageID)
+	if sourceMessageID != "" {
+		return sourceMessageID
+	}
+	if record.RowID != 0 {
+		return fmt.Sprintf("row:%d", record.RowID)
+	}
+	return "unknown"
+}
+
+func appleMailAccountIdentitySet(identities []string) map[string]struct{} {
+	set := make(map[string]struct{}, len(identities))
+	for _, identity := range identities {
+		if normalized := normalizeAppleMailEmail(identity); normalized != "" {
+			set[normalized] = struct{}{}
+		}
+	}
+	return set
+}
+
+func appleMailMailboxRoleByID(mailboxes []AppleMailMailbox) map[string]string {
+	roles := make(map[string]string, len(mailboxes))
+	for _, mailbox := range mailboxes {
+		id := strings.TrimSpace(mailbox.ID)
+		if id == "" {
+			continue
+		}
+		roles[id] = normalizeAppleMailMailboxRole(mailbox.Role)
+	}
+	return roles
+}
+
+func appleMailInferDirection(record AppleMailRecord, normalizer appleMailNormalizer) (string, []string) {
+	if from := normalizeAppleMailEmail(record.From.Email); from != "" {
+		if sourceAccount := normalizeAppleMailEmail(record.SourceAccount); sourceAccount != "" && from == sourceAccount {
+			return "outbound", nil
+		}
+		if _, ok := normalizer.accountIdentities[from]; ok {
+			return "outbound", nil
+		}
+	}
+
+	switch appleMailMailboxDirectionRole(record.SourceMailbox, normalizer.mailboxRoles) {
+	case "outbound":
+		return "outbound", nil
+	case "inbound":
+		return "inbound", nil
+	default:
+		return "inbound", []string{sanitizeAppleMailDiagnostic("apple_mail ambiguous direction defaulted to inbound")}
+	}
+}
+
+func appleMailMailboxDirectionRole(mailboxID string, mailboxRoles map[string]string) string {
+	role := normalizeAppleMailMailboxRole(mailboxRoles[strings.TrimSpace(mailboxID)])
+	if role == "" {
+		role = normalizeAppleMailMailboxRole(mailboxID)
+	}
+	switch role {
+	case "sent", "sent messages", "sent-mail", "sent_mail", "outbox":
+		return "outbound"
+	case "inbox":
+		return "inbound"
+	default:
+		return ""
+	}
+}
+
+func appleMailPreferredDuplicateRecord(candidate, current AppleMailRecord, mailboxRoles map[string]string) bool {
+	candidateRank := appleMailMailboxPreferenceRank(candidate.SourceMailbox, mailboxRoles)
+	currentRank := appleMailMailboxPreferenceRank(current.SourceMailbox, mailboxRoles)
+	if candidateRank != currentRank {
+		return candidateRank < currentRank
+	}
+	return compareAppleMailRecords(candidate, current) < 0
+}
+
+func appleMailMailboxPreferenceRank(mailboxID string, mailboxRoles map[string]string) int {
+	role := normalizeAppleMailMailboxRole(mailboxRoles[strings.TrimSpace(mailboxID)])
+	if role == "" {
+		role = normalizeAppleMailMailboxRole(mailboxID)
+	}
+	switch role {
+	case "sent", "sent messages", "sent-mail", "sent_mail", "outbox":
+		return 0
+	case "inbox":
+		return 1
+	case "archive", "all", "all mail", "all-mail", "all_mail":
+		return 2
+	case "trash", "junk", "spam", "draft", "drafts":
+		return 9
+	default:
+		return 3
+	}
+}
+
+func appleMailParticipantHandles(record AppleMailRecord) []string {
+	seen := map[string]struct{}{}
+	add := func(address Address) {
+		if email := normalizeAppleMailEmail(address.Email); email != "" {
+			seen[email] = struct{}{}
+		}
+	}
+	add(record.From)
+	for _, address := range record.To {
+		add(address)
+	}
+	for _, address := range record.CC {
+		add(address)
+	}
+	for _, address := range record.BCC {
+		add(address)
+	}
+	handles := make([]string, 0, len(seen))
+	for email := range seen {
+		handles = append(handles, email)
+	}
+	sort.Strings(handles)
+	return handles
+}
+
+func normalizeAppleMailEmail(email string) string {
+	return strings.ToLower(strings.TrimSpace(email))
+}
+
+func normalizeAppleMailMailboxRole(role string) string {
+	return strings.ToLower(strings.TrimSpace(role))
 }
 
 func cloneAppleMailHeaders(headers map[string]string) map[string]string {
