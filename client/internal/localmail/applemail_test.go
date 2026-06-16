@@ -495,6 +495,175 @@ func TestAppleMailDuplicateSourceIdentityPreferredMailboxIsStable(t *testing.T) 
 	}
 }
 
+func TestAppleMailBodyExtractionPrefersPlaintextAndRetainsHTML(t *testing.T) {
+	record := appleMailTestRecord(920, "inbox", "body-both", time.Date(2026, 6, 15, 16, 0, 0, 0, time.UTC))
+	record.BodyText = "Plain text wins."
+	record.BodyHTML = "<p>HTML is preserved.</p>"
+	result, err := AppleMailReader{}.Scan(context.Background(), AppleMailScanRequest{
+		Store:     AppleMailStore{Layout: "macos15-sequoia", Messages: []AppleMailRecord{record}},
+		BatchSize: 100,
+	})
+	if err != nil {
+		t.Fatalf("Scan() error = %v", err)
+	}
+	message := onlyAppleMailTestMessage(t, result.Messages)
+	if message.BodyText != "Plain text wins." {
+		t.Fatalf("BodyText = %q, want plaintext body", message.BodyText)
+	}
+	if message.BodyHTML != "<p>HTML is preserved.</p>" {
+		t.Fatalf("BodyHTML = %q, want retained HTML", message.BodyHTML)
+	}
+}
+
+func TestAppleMailHTMLOnlyBodyFallsBackToReadableText(t *testing.T) {
+	record := appleMailTestRecord(921, "inbox", "html-only", time.Date(2026, 6, 15, 16, 5, 0, 0, time.UTC))
+	record.BodyText = ""
+	record.BodyHTML = `<html><head><style>.x{}</style></head><body><p>Hello <strong>customer</strong></p><script>drop()</script></body></html>`
+	result, err := AppleMailReader{}.Scan(context.Background(), AppleMailScanRequest{
+		Store:     AppleMailStore{Layout: "macos14-sonoma", Messages: []AppleMailRecord{record}},
+		BatchSize: 100,
+	})
+	if err != nil {
+		t.Fatalf("Scan() error = %v", err)
+	}
+	message := onlyAppleMailTestMessage(t, result.Messages)
+	if message.BodyText != "Hello customer" {
+		t.Fatalf("BodyText = %q, want readable text derived from HTML", message.BodyText)
+	}
+	if message.BodyHTML == "" {
+		t.Fatalf("BodyHTML empty, want retained HTML")
+	}
+}
+
+func TestAppleMailThreadingHeadersAreWhitelistedAndValidated(t *testing.T) {
+	record := appleMailTestRecord(922, "inbox", "threading-valid", time.Date(2026, 6, 15, 16, 10, 0, 0, time.UTC))
+	record.RawHeaders = map[string]string{
+		"Message-ID":   "<message-922@example.test>",
+		"In-Reply-To":  "<message-900@example.test>",
+		"References":   "<message-899@example.test> <message-900@example.test>",
+		"Subject":      "not a threading header",
+		"X-Irrelevant": "not retained",
+	}
+	result, err := AppleMailReader{}.Scan(context.Background(), AppleMailScanRequest{
+		Store:     AppleMailStore{Layout: "macos15-sequoia", Messages: []AppleMailRecord{record}},
+		BatchSize: 100,
+	})
+	if err != nil {
+		t.Fatalf("Scan() error = %v", err)
+	}
+	headers := onlyAppleMailTestMessage(t, result.Messages).RawHeaders
+	if len(headers) != 3 {
+		t.Fatalf("RawHeaders = %#v, want only three threading headers", headers)
+	}
+	for _, key := range []string{"Message-ID", "In-Reply-To", "References"} {
+		if headers[key] != record.RawHeaders[key] {
+			t.Fatalf("RawHeaders[%q] = %q, want %q", key, headers[key], record.RawHeaders[key])
+		}
+	}
+}
+
+func TestAppleMailMalformedThreadingHeadersDoNotBlockMessage(t *testing.T) {
+	record := appleMailTestRecord(923, "archive", "threading-malformed", time.Date(2026, 6, 15, 16, 15, 0, 0, time.UTC))
+	record.SourceThreadID = "apple-thread-923"
+	record.RawHeaders = map[string]string{
+		"Message-ID":  "not an rfc id",
+		"References":  "<ok@example.test> malformed",
+		"In-Reply-To": "<reply@example.test>",
+	}
+	result, err := AppleMailReader{}.Scan(context.Background(), AppleMailScanRequest{
+		Store:     AppleMailStore{Layout: "macos14-sonoma", Messages: []AppleMailRecord{record}},
+		BatchSize: 100,
+	})
+	if err != nil {
+		t.Fatalf("Scan() error = %v", err)
+	}
+	message := onlyAppleMailTestMessage(t, result.Messages)
+	if message.SourceThreadID != "apple-thread-923" || message.BodyText == "" {
+		t.Fatalf("message = %#v, want emitted with Apple Mail thread fallback and body", message)
+	}
+	if got := message.RawHeaders["In-Reply-To"]; got != "<reply@example.test>" {
+		t.Fatalf("In-Reply-To = %q, want valid header retained", got)
+	}
+	if _, ok := message.RawHeaders["Message-ID"]; ok {
+		t.Fatalf("RawHeaders = %#v, want malformed Message-ID omitted", message.RawHeaders)
+	}
+	if result.Metadata.HeaderWarnings == 0 {
+		t.Fatalf("HeaderWarnings = 0, want malformed header warning")
+	}
+}
+
+func TestAppleMailAttachmentParseFailureDoesNotDropBody(t *testing.T) {
+	record := appleMailTestRecord(924, "inbox", "attachment-warning", time.Date(2026, 6, 15, 16, 20, 0, 0, time.UTC))
+	record.HasAttachmentBinary = true
+	record.AttachmentParseError = errors.New("binary:/Users/example/raw-image.png cannot parse inline image")
+	result, err := AppleMailReader{}.Scan(context.Background(), AppleMailScanRequest{
+		Store:     AppleMailStore{Layout: "macos15-sequoia", Messages: []AppleMailRecord{record}},
+		BatchSize: 100,
+	})
+	if err != nil {
+		t.Fatalf("Scan() error = %v", err)
+	}
+	message := onlyAppleMailTestMessage(t, result.Messages)
+	if message.BodyText == "" {
+		t.Fatalf("BodyText empty, want body emitted despite attachment parse failure")
+	}
+	joined := strings.Join(result.AttachmentDiagnostics, " ")
+	if joined == "" {
+		t.Fatalf("AttachmentDiagnostics empty, want sanitized parse diagnostic")
+	}
+	for _, forbidden := range []string{"binary:", "/Users/example", "raw-image.png"} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("AttachmentDiagnostics = %#v leaked %q", result.AttachmentDiagnostics, forbidden)
+		}
+	}
+}
+
+func TestAppleMailCorruptBodySkipPreservesCursorProgress(t *testing.T) {
+	first := appleMailTestRecord(925, "inbox", "before-corrupt", time.Date(2026, 6, 15, 16, 25, 0, 0, time.UTC))
+	corrupt := appleMailTestRecord(926, "inbox", "corrupt-last", time.Date(2026, 6, 15, 16, 30, 0, 0, time.UTC))
+	corrupt.CorruptBody = true
+	result, err := AppleMailReader{}.Scan(context.Background(), AppleMailScanRequest{
+		Store:     AppleMailStore{Layout: "macos14-sonoma", Messages: []AppleMailRecord{first, corrupt}},
+		BatchSize: 100,
+	})
+	if err != nil {
+		t.Fatalf("Scan() error = %v", err)
+	}
+	if got, want := strings.Join(appleMailMessageIDs(result.Messages), ","), "before-corrupt"; got != want {
+		t.Fatalf("emitted IDs = %q, want %q", got, want)
+	}
+	if result.Metadata.Skipped != 1 || result.Metadata.BodyWarnings == 0 {
+		t.Fatalf("metadata = %#v, want skipped corrupt body and body warning", result.Metadata)
+	}
+	if result.CursorProposal.HighestRowID != 926 || result.CursorProposal.TieBreakerMessageID != "corrupt-last" {
+		t.Fatalf("CursorProposal = %#v, want cursor progress through skipped corrupt item", result.CursorProposal)
+	}
+}
+
+func TestAppleMailBodyAndHeaderWarningMetadata(t *testing.T) {
+	corrupt := appleMailTestRecord(927, "inbox", "corrupt-body", time.Date(2026, 6, 15, 16, 35, 0, 0, time.UTC))
+	corrupt.CorruptBody = true
+	malformed := appleMailTestRecord(928, "inbox", "malformed-header", time.Date(2026, 6, 15, 16, 40, 0, 0, time.UTC))
+	malformed.MalformedHeaders = true
+	result, err := AppleMailReader{}.Scan(context.Background(), AppleMailScanRequest{
+		Store:     AppleMailStore{Layout: "macos15-sequoia", Messages: []AppleMailRecord{corrupt, malformed}},
+		BatchSize: 100,
+	})
+	if err != nil {
+		t.Fatalf("Scan() error = %v", err)
+	}
+	if result.Metadata.BodyWarnings != 1 || result.Metadata.HeaderWarnings != 1 {
+		t.Fatalf("metadata = %#v, want one body warning and one header warning", result.Metadata)
+	}
+	for _, diagnostic := range result.Diagnostics {
+		for _, forbidden := range []string{"corrupt-body", "malformed-header", "Message-ID:", "Bearer ", "PAIR-"} {
+			if strings.Contains(diagnostic, forbidden) {
+				t.Fatalf("diagnostic %q leaked forbidden value %q", diagnostic, forbidden)
+			}
+		}
+	}
+}
+
 func appleMailTestRecord(rowID int64, mailbox, sourceMessageID string, occurredAt time.Time) AppleMailRecord {
 	return AppleMailRecord{
 		RowID:           rowID,

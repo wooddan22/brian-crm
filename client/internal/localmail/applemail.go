@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"regexp"
 	"sort"
 	"strings"
@@ -33,7 +34,14 @@ var (
 	appleMailBearerTokenPattern = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+`)
 	appleMailPairingCodePattern = regexp.MustCompile(`\bPAIR-[A-Za-z0-9._-]+`)
 	appleMailHeaderLinePattern  = regexp.MustCompile(`(?im)^(message-id|references|in-reply-to|authorization)\s*:\s*.*$`)
+	appleMailMessageIDPattern   = regexp.MustCompile(`^<[^<>\s@]+@[^<>\s@]+>$`)
+	appleMailReferencesPattern  = regexp.MustCompile(`^<[^<>\s@]+@[^<>\s@]+>(\s+<[^<>\s@]+@[^<>\s@]+>)*$`)
+	appleMailScriptStylePattern = regexp.MustCompile(`(?is)<(script|style)\b[^>]*>.*?</(script|style)>`)
+	appleMailTagPattern         = regexp.MustCompile(`(?s)<[^>]+>`)
+	appleMailWhitespacePattern  = regexp.MustCompile(`\s+`)
 )
+
+const appleMailMaxBodyHTMLBytes = 1 << 20
 
 // AppleMailReader is the feature boundary for probing and scanning local Apple
 // Mail stores. Implementations must access Apple Mail data read-only and return
@@ -160,6 +168,9 @@ func (AppleMailReader) Scan(ctx context.Context, request AppleMailScanRequest) (
 		result.Metadata.Scanned++
 		if record.CorruptBody {
 			result.Metadata.Skipped++
+			result.Metadata.BodyWarnings++
+			result.Diagnostics = append(result.Diagnostics, sanitizeAppleMailDiagnostic("apple_mail content parse warning"))
+			result.CursorProposal = advanceAppleMailCursorProposal(result.CursorProposal, record)
 			continue
 		}
 
@@ -178,15 +189,18 @@ func (AppleMailReader) Scan(ctx context.Context, request AppleMailScanRequest) (
 	})
 
 	for _, record := range selectedRecords {
-		message, diagnostics := appleMailRecordToMessage(record, normalizer)
+		message, diagnostics, warnings := appleMailRecordToMessage(record, normalizer)
 		result.Messages = append(result.Messages, message)
 		currentChunk = append(currentChunk, message)
 		if len(currentChunk) > result.PeakBufferedMessages {
 			result.PeakBufferedMessages = len(currentChunk)
 		}
 		result.Metadata.Emitted++
+		result.Metadata.BodyWarnings += warnings.body
+		result.Metadata.HeaderWarnings += warnings.header
+		result.AttachmentDiagnostics = append(result.AttachmentDiagnostics, warnings.attachmentDiagnostics...)
 		result.Diagnostics = append(result.Diagnostics, diagnostics...)
-		result.CursorProposal = appleMailCursorForRecord(record)
+		result.CursorProposal = advanceAppleMailCursorProposal(result.CursorProposal, record)
 		if len(currentChunk) == batchSize {
 			flushChunk()
 		}
@@ -363,6 +377,16 @@ func appleMailCursorForRecord(record AppleMailRecord) AppleMailCursor {
 	}
 }
 
+func advanceAppleMailCursorProposal(current AppleMailCursor, record AppleMailRecord) AppleMailCursor {
+	if current.MailboxID == "" && current.HighestRowID == 0 && current.LastSourceTimestamp.IsZero() && current.TieBreakerMessageID == "" {
+		return appleMailCursorForRecord(record)
+	}
+	if appleMailRecordAfterCursor(record, current) {
+		return appleMailCursorForRecord(record)
+	}
+	return current
+}
+
 func compareAppleMailRecords(left, right AppleMailRecord) int {
 	if left.SourceMailbox != right.SourceMailbox {
 		if left.SourceMailbox < right.SourceMailbox {
@@ -396,7 +420,13 @@ type appleMailNormalizer struct {
 	mailboxRoles      map[string]string
 }
 
-func appleMailRecordToMessage(record AppleMailRecord, normalizer appleMailNormalizer) (Message, []string) {
+type appleMailRecordWarnings struct {
+	body                  int
+	header                int
+	attachmentDiagnostics []string
+}
+
+func appleMailRecordToMessage(record AppleMailRecord, normalizer appleMailNormalizer) (Message, []string, appleMailRecordWarnings) {
 	sourceAccount := strings.TrimSpace(record.SourceAccount)
 	sourceMailbox := strings.TrimSpace(record.SourceMailbox)
 	sourceMessageID := appleMailSourceMessageID(record)
@@ -408,6 +438,15 @@ func appleMailRecordToMessage(record AppleMailRecord, normalizer appleMailNormal
 		occurredAt = &normalized
 	}
 	direction, diagnostics := appleMailInferDirection(record, normalizer)
+	bodyText, bodyHTML, bodyWarnings := appleMailNormalizeBody(record)
+	rawHeaders, headerWarnings := appleMailThreadingHeaders(record)
+	attachmentWarnings := appleMailAttachmentWarnings(record)
+	if bodyWarnings > 0 {
+		diagnostics = append(diagnostics, sanitizeAppleMailDiagnostic("apple_mail content parse warning"))
+	}
+	if headerWarnings > 0 {
+		diagnostics = append(diagnostics, sanitizeAppleMailDiagnostic("apple_mail threading header parse warning"))
+	}
 	message := Message{
 		ClientMessageID:    strings.Join([]string{"apple_mail", sourceAccount, sourceMessageID}, ":"),
 		SourceSystem:       "apple_mail",
@@ -422,9 +461,9 @@ func appleMailRecordToMessage(record AppleMailRecord, normalizer appleMailNormal
 		To:                 append([]Address(nil), record.To...),
 		CC:                 append([]Address(nil), record.CC...),
 		BCC:                append([]Address(nil), record.BCC...),
-		BodyText:           record.BodyText,
-		BodyHTML:           record.BodyHTML,
-		RawHeaders:         cloneAppleMailHeaders(record.RawHeaders),
+		BodyText:           bodyText,
+		BodyHTML:           bodyHTML,
+		RawHeaders:         rawHeaders,
 		SourceOccurredAt:   sourceOccurredAt,
 		SourceTimestamp:    sourceOccurredAt,
 		ParticipantHandles: appleMailParticipantHandles(record),
@@ -436,7 +475,105 @@ func appleMailRecordToMessage(record AppleMailRecord, normalizer appleMailNormal
 			message.ReceivedAt = occurredAt
 		}
 	}
-	return message, diagnostics
+	return message, diagnostics, appleMailRecordWarnings{
+		body:                  bodyWarnings + attachmentWarnings.body,
+		header:                headerWarnings,
+		attachmentDiagnostics: attachmentWarnings.attachmentDiagnostics,
+	}
+}
+
+func appleMailNormalizeBody(record AppleMailRecord) (string, string, int) {
+	bodyText := strings.TrimSpace(record.BodyText)
+	bodyHTML := strings.TrimSpace(record.BodyHTML)
+	warnings := 0
+	if len(bodyHTML) > appleMailMaxBodyHTMLBytes {
+		bodyHTML = ""
+		warnings++
+	}
+	if bodyText == "" && bodyHTML != "" {
+		bodyText = appleMailHTMLToText(bodyHTML)
+		if bodyText == "" {
+			warnings++
+		}
+	}
+	return bodyText, bodyHTML, warnings
+}
+
+func appleMailHTMLToText(input string) string {
+	withoutScripts := appleMailScriptStylePattern.ReplaceAllString(input, " ")
+	withoutTags := appleMailTagPattern.ReplaceAllString(withoutScripts, " ")
+	unescaped := html.UnescapeString(withoutTags)
+	return strings.TrimSpace(appleMailWhitespacePattern.ReplaceAllString(unescaped, " "))
+}
+
+func appleMailThreadingHeaders(record AppleMailRecord) (map[string]string, int) {
+	out := map[string]string{}
+	warned := record.MalformedHeaders
+	for key, value := range record.RawHeaders {
+		canonical, ok := appleMailCanonicalThreadingHeader(key)
+		if !ok {
+			continue
+		}
+		trimmed := strings.TrimSpace(value)
+		if !appleMailValidThreadingHeader(canonical, trimmed) {
+			warned = true
+			continue
+		}
+		out[canonical] = trimmed
+	}
+	if len(out) == 0 {
+		out = nil
+	}
+	if warned {
+		return out, 1
+	}
+	return out, 0
+}
+
+func appleMailCanonicalThreadingHeader(key string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "message-id":
+		return "Message-ID", true
+	case "in-reply-to":
+		return "In-Reply-To", true
+	case "references":
+		return "References", true
+	default:
+		return "", false
+	}
+}
+
+func appleMailValidThreadingHeader(key, value string) bool {
+	if value == "" {
+		return false
+	}
+	switch key {
+	case "Message-ID", "In-Reply-To":
+		return appleMailMessageIDPattern.MatchString(value)
+	case "References":
+		return appleMailReferencesPattern.MatchString(value)
+	default:
+		return false
+	}
+}
+
+func appleMailAttachmentWarnings(record AppleMailRecord) appleMailRecordWarnings {
+	if !record.HasAttachmentBinary && record.AttachmentParseError == nil {
+		return appleMailRecordWarnings{}
+	}
+	warnings := appleMailRecordWarnings{}
+	if record.AttachmentParseError != nil {
+		warnings.body = 1
+		warnings.attachmentDiagnostics = append(warnings.attachmentDiagnostics, sanitizeAppleMailAttachmentDiagnostic(record.AttachmentParseError))
+	}
+	return warnings
+}
+
+func sanitizeAppleMailAttachmentDiagnostic(err error) string {
+	if err == nil {
+		return ""
+	}
+	return sanitizeAppleMailDiagnostic("apple_mail attachment parse warning")
 }
 
 func appleMailRecordSourceIdentity(record AppleMailRecord) string {

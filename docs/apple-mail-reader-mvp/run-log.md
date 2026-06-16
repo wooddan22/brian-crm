@@ -93,6 +93,34 @@
     - `go test ./client/...` passed
   notes:
     - Implemented identity normalization, participant/timestamp metadata, direction inference, ambiguous-direction diagnostics, and duplicate mailbox dedupe only. MIME body extraction, RFC threading header filtering, sync chunk outcomes, and durable watermark writes remain for later phases.
+- phase: Phase 4 - Body, Threading Headers, And Attachment Omission
+  status: COMPLETE
+  completed: 2026-06-16
+  tests_added:
+    - `client/internal/localmail/applemail_test.go`
+  acceptance_switched_on:
+    - AC-5
+    - AC-6
+    - AC-7
+    - AC-8
+    - AC-9
+    - AC-10
+  acs_closed:
+    - AC-5
+    - AC-6
+    - AC-7
+    - AC-8
+    - AC-9
+    - AC-10
+  partial:
+    - AC-22 parse warning counts complete; final observability aggregation remains for Phase 6
+  verification:
+    - `go test ./client/internal/localmail` passed
+    - `APPLE_MAIL_READER_MVP_ACCEPTANCE=1 go test ./client/tests/acceptance -run '^TestAC(1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20)($|[A-Z])'` passed
+    - `APPLE_MAIL_READER_MVP_ACCEPTANCE=1 go test ./client/tests/acceptance -run '^TestAC22($|[A-Z])'` passed for the Phase 4 parse-warning partial slice
+    - `go test ./client/...` passed
+  notes:
+    - Implemented plaintext-first body extraction, HTML retention and readable fallback text, RFC threading-header filtering, malformed-header tolerance, attachment binary omission diagnostics, corrupt-body skip cursor progress, and parse-warning counters only. Cloud upload outcomes, durable watermark writes, and final privacy/observability integration remain for later phases.
 
 ## Soft flags
 - type: process-deviation
@@ -115,5 +143,10 @@
   what: Preferred duplicate mailbox appearances by role priority `sent/outbox`, then `inbox`, then `archive/all`, then other non-excluded mailboxes with lexical/row tie breakers.
   why: The approved requirements require deterministic preferred-mailbox selection but leave the exact preference order open; this order preserves strong direction-signal mailboxes before neutral containers.
   check: Confirm this preferred-mailbox priority is acceptable for production Apple Mail duplicate appearances.
+- type: interpretation
+  phase: Phase 4
+  what: Retained HTML only when the fixture body is at or below 1 MiB; larger HTML bodies are omitted from `BodyHTML` and counted as body parse warnings.
+  why: The approved plan requires HTML retention within ingestion limits but does not specify an exact local byte limit; 1 MiB is a conservative per-message guard for the local ingestion shape.
+  check: Confirm the production ingestion API's intended body-size limit before replacing fixture-backed parsing with real MIME extraction.
 
 ## Hard ejects
