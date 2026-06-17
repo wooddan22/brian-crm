@@ -63,7 +63,7 @@
     - `env GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/localmail ./client/tests/acceptance`: passing
     - `env GOCACHE=/private/tmp/brian-crm-go-build go test ./client/...`: sandbox run failed only because `httptest` local port binding was blocked in `client/internal/api` and `client/internal/appshell`; elevated rerun passed
   - acs_closed: AC-4, AC-5, AC-8, AC-9, AC-10, AC-11, AC-12, AC-14, AC-17, AC-18
-  - partial: AC-24, AC-25
+  - partial: AC-22, AC-24, AC-25
   - deviations: none
   - soft_flags: 1
   - commit: Implement iMessage reader Phase 3 normalization for AC-4 AC-5 AC-8 AC-12 AC-14 AC-17 AC-18
@@ -83,6 +83,22 @@
   - deviations: none
   - soft_flags: none
   - commit: Implement iMessage reader Phase 4 edits and attachments for AC-6 AC-7 AC-13 AC-15 AC-16
+- Phase 5 - Sync Chunk Outcomes And Global Watermark Safety
+  - status: COMPLETE
+  - tests_added:
+    - `client/internal/sync/imessage_test.go`
+  - acceptance_switched_on: AC-23, AC-2, AC-3, AC-19
+  - suite_result:
+    - `env GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/sync`: passing
+    - `env GOCACHE=/private/tmp/brian-crm-go-build IMESSAGE_READER_MVP_ACCEPTANCE=1 go test ./client/tests/acceptance -run '^TestIMessageAC(2|3|19|23)([^0-9]|$)'`: passing
+    - `env GOCACHE=/private/tmp/brian-crm-go-build IMESSAGE_READER_MVP_ACCEPTANCE=1 go test ./client/tests/acceptance -run '^TestIMessageAC(1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23)([^0-9]|$)'`: passing
+    - `env GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/sync ./client/internal/watermark ./client/tests/acceptance`: passing
+    - `env GOCACHE=/private/tmp/brian-crm-go-build go test ./client/...`: passing
+  - acs_closed: AC-23, AC-2, AC-3
+  - partial: AC-24, AC-25
+  - deviations: none
+  - soft_flags: none
+  - commit: Implement iMessage reader Phase 5 sync safety for AC-23 AC-2 AC-3 AC-19
 
 ## Soft flags
 - type: process-deviation
