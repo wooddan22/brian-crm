@@ -35,6 +35,22 @@
   - deviations: previous delegated phase command was not regex-anchored, causing out-of-phase acceptance tests to run; resumed verification used the approved anchored selector
   - soft_flags: none
   - commit: Implement iMessage reader Phase 1 gate
+- Phase 2 - Global Cursor, Lookback, And Bounded Scan Planner
+  - status: COMPLETE
+  - tests_added:
+    - `client/internal/localmail/imessage_phase2_test.go`
+  - acceptance_switched_on: AC-19, AC-20, AC-22
+  - suite_result:
+    - `env GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/localmail`: passing
+    - `env GOCACHE=/private/tmp/brian-crm-go-build IMESSAGE_READER_MVP_ACCEPTANCE=1 go test ./client/tests/acceptance -run '^TestIMessageAC(19|20|22)([^0-9]|$)'`: passing
+    - `env GOCACHE=/private/tmp/brian-crm-go-build IMESSAGE_READER_MVP_ACCEPTANCE=1 go test ./client/tests/acceptance -run '^TestIMessageAC(1|2|3|19|20|21|22)([^0-9]|$)'`: passing
+    - `env GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/localmail ./client/tests/acceptance`: passing
+    - `env GOCACHE=/private/tmp/brian-crm-go-build go test ./client/...`: sandbox run failed only because `httptest` local port binding was blocked in `client/internal/api` and `client/internal/appshell`; elevated rerun passed
+  - acs_closed: AC-19, AC-20
+  - partial: AC-22, AC-25
+  - deviations: none
+  - soft_flags: none
+  - commit: Implement iMessage reader Phase 2 planner for AC-19 AC-20 AC-22
 
 ## Soft flags
 - type: process-deviation

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -19,6 +20,9 @@ const (
 	IMessageStatusUnsupportedSchema = "unsupported_schema"
 	IMessageStatusPermissionDenied  = "permission_denied"
 	IMessageStatusInvalidLookback   = "invalid_lookback"
+
+	iMessageMaxInitialLookbackDays = 30
+	iMessageMaxChunkSize           = 100
 )
 
 var (
@@ -90,6 +94,66 @@ func (IMessageReader) Scan(ctx context.Context, request IMessageScanRequest) (IM
 		result.Metadata.UnsupportedSchema++
 		return result, IMessageSourceError{Kind: IMessageStatusUnsupportedSchema, Err: ErrIMessageUnsupportedSchema}
 	}
+	if request.InitialLookbackDays > iMessageMaxInitialLookbackDays {
+		result.ErrorKind = IMessageStatusInvalidLookback
+		return result, ErrIMessageLookbackTooLarge
+	}
+
+	batchSize := normalizeIMessageBatchSize(request.BatchSize)
+	boundary := time.Time{}
+	if request.Cursor == nil && request.InitialLookbackDays > 0 {
+		now := request.Store.Now
+		if now.IsZero() {
+			now = time.Now()
+		}
+		boundary = now.UTC().AddDate(0, 0, -request.InitialLookbackDays)
+		result.InitializedFromBoundary = boundary
+	}
+
+	records := append([]IMessageRecord(nil), request.Store.Records...)
+	sort.SliceStable(records, func(i, j int) bool {
+		return compareIMessageRecordPositions(records[i], records[j]) < 0
+	})
+
+	if request.Cursor != nil {
+		result.CursorProposal = *request.Cursor
+	}
+	var currentChunk []IMessageCommunication
+	var lastCursor IMessageCursor
+	hasLastCursor := false
+	for _, record := range records {
+		if !recordPassesIMessageScanBounds(record, request.Cursor, boundary) {
+			continue
+		}
+		result.Metadata.Scanned++
+
+		comm := IMessageCommunication{
+			ClientMessageID: record.GUID,
+			SourceSystem:    "imessage",
+			SourceKind:      "imessage",
+			SourceMessageID: record.GUID,
+		}
+		result.Communications = append(result.Communications, comm)
+		result.Metadata.Emitted++
+		currentChunk = append(currentChunk, comm)
+		if len(currentChunk) > result.PeakBufferedMessages {
+			result.PeakBufferedMessages = len(currentChunk)
+		}
+		if len(currentChunk) == batchSize {
+			result.Chunks = append(result.Chunks, currentChunk)
+			currentChunk = nil
+		}
+
+		lastCursor = cursorForIMessageRecord(record)
+		hasLastCursor = true
+	}
+	if len(currentChunk) > 0 {
+		result.Chunks = append(result.Chunks, currentChunk)
+	}
+	if hasLastCursor {
+		result.CursorProposal = lastCursor
+	}
+	result.LoadedFullDatabaseBeforeEmit = false
 	return result, nil
 }
 
@@ -199,6 +263,39 @@ func looksLikeIMessagePrivateDiagnostic(input string) bool {
 		}
 	}
 	return false
+}
+
+func normalizeIMessageBatchSize(batchSize int) int {
+	if batchSize <= 0 || batchSize > iMessageMaxChunkSize {
+		return iMessageMaxChunkSize
+	}
+	return batchSize
+}
+
+func compareIMessageRecordPositions(left, right IMessageRecord) int {
+	return compareIMessageCursors(cursorForIMessageRecord(left), cursorForIMessageRecord(right))
+}
+
+func recordPassesIMessageScanBounds(record IMessageRecord, cursor *IMessageCursor, boundary time.Time) bool {
+	if cursor != nil {
+		return compareIMessageCursors(cursorForIMessageRecord(record), *cursor) > 0
+	}
+	if !boundary.IsZero() && record.OccurredAt.UTC().Before(boundary) {
+		return false
+	}
+	return true
+}
+
+func cursorForIMessageRecord(record IMessageRecord) IMessageCursor {
+	return IMessageCursor{
+		HighestRowID:        record.RowID,
+		LastSourceTimestamp: record.OccurredAt.UTC(),
+		TieBreakerIdentity:  iMessageRecordTieBreakerIdentity(record),
+	}
+}
+
+func iMessageRecordTieBreakerIdentity(record IMessageRecord) string {
+	return strings.TrimSpace(record.GUID)
 }
 
 // IMessageStore describes a fixture or production Messages source presented to
@@ -333,6 +430,25 @@ type IMessageCursor struct {
 	HighestRowID        int64
 	LastSourceTimestamp time.Time
 	TieBreakerIdentity  string
+}
+
+func compareIMessageCursors(left, right IMessageCursor) int {
+	switch {
+	case left.HighestRowID < right.HighestRowID:
+		return -1
+	case left.HighestRowID > right.HighestRowID:
+		return 1
+	case left.LastSourceTimestamp.Before(right.LastSourceTimestamp):
+		return -1
+	case left.LastSourceTimestamp.After(right.LastSourceTimestamp):
+		return 1
+	case left.TieBreakerIdentity < right.TieBreakerIdentity:
+		return -1
+	case left.TieBreakerIdentity > right.TieBreakerIdentity:
+		return 1
+	default:
+		return 0
+	}
 }
 
 // IMessageAccessTrace exposes read-only database access behavior for
