@@ -67,6 +67,22 @@
   - deviations: none
   - soft_flags: 1
   - commit: Implement iMessage reader Phase 3 normalization for AC-4 AC-5 AC-8 AC-12 AC-14 AC-17 AC-18
+- Phase 4 - Edit Revisions And Attachment Metadata
+  - status: COMPLETE
+  - tests_added:
+    - `client/internal/localmail/imessage_test.go`
+  - acceptance_switched_on: AC-6, AC-7, AC-13, AC-15, AC-16
+  - suite_result:
+    - `env GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/localmail`: passing
+    - `env GOCACHE=/private/tmp/brian-crm-go-build IMESSAGE_READER_MVP_ACCEPTANCE=1 go test ./client/tests/acceptance -run '^TestIMessageAC(6|7|13|15|16)([^0-9]|$)'`: passing
+    - `env GOCACHE=/private/tmp/brian-crm-go-build IMESSAGE_READER_MVP_ACCEPTANCE=1 go test ./client/tests/acceptance -run '^TestIMessageAC(1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22)([^0-9]|$)'`: passing
+    - `env GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/localmail ./client/tests/acceptance`: passing
+    - `env GOCACHE=/private/tmp/brian-crm-go-build go test ./client/...`: sandbox run failed only because `httptest` local port binding was blocked in `client/internal/api` and `client/internal/appshell`; elevated rerun was not performed because the phase instruction says the orchestrator will rerun this case with elevated permission
+  - acs_closed: AC-6, AC-7, AC-13, AC-15, AC-16
+  - partial: AC-24, AC-25
+  - deviations: none
+  - soft_flags: none
+  - commit: Implement iMessage reader Phase 4 edits and attachments for AC-6 AC-7 AC-13 AC-15 AC-16
 
 ## Soft flags
 - type: process-deviation

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"regexp"
 	"sort"
 	"strconv"
@@ -135,6 +136,12 @@ func (IMessageReader) Scan(ctx context.Context, request IMessageScanRequest) (IM
 		}
 		result.Communications = append(result.Communications, comm)
 		result.Metadata.Emitted++
+		if strings.TrimSpace(record.BodyText) == "" && len(comm.AttachmentMetadata) > 0 {
+			result.Metadata.AttachmentOnly++
+		}
+		if isReliableIMessageEditRevision(record) {
+			result.Metadata.EditRevisions++
+		}
 		currentChunk = append(currentChunk, comm)
 		if len(currentChunk) > result.PeakBufferedMessages {
 			result.PeakBufferedMessages = len(currentChunk)
@@ -166,6 +173,7 @@ const (
 	iMessageSkipInvalidDirection iMessageSkipReason = "invalid_direction"
 	iMessageSkipEmpty            iMessageSkipReason = "empty"
 	iMessageSkipDeleted          iMessageSkipReason = "deleted"
+	iMessageSkipAlreadySynced    iMessageSkipReason = "already_synced"
 )
 
 func normalizeIMessageRecord(record IMessageRecord, requestSourceAccount string) (IMessageCommunication, iMessageSkipReason, bool) {
@@ -188,22 +196,29 @@ func normalizeIMessageRecord(record IMessageRecord, requestSourceAccount string)
 		return IMessageCommunication{}, iMessageSkipInvalidDirection, false
 	}
 
+	if record.PreviouslySynced && !isReliableIMessageEditRevision(record) {
+		return IMessageCommunication{}, iMessageSkipAlreadySynced, false
+	}
+
 	bodyText := strings.TrimSpace(record.BodyText)
-	if bodyText == "" {
+	attachmentMetadata := projectIMessageAttachmentMetadata(record.Attachments)
+	if bodyText == "" && len(attachmentMetadata) == 0 && !isReliableIMessageEditRevision(record) {
 		return IMessageCommunication{}, iMessageSkipEmpty, false
 	}
 
+	sourceIdentity := iMessageSourceIdentity(record)
 	return IMessageCommunication{
-		ClientMessageID:    guid,
+		ClientMessageID:    sourceIdentity,
 		SourceSystem:       "imessage",
 		SourceKind:         "imessage",
 		SourceAccount:      sourceAccountForIMessageRecord(record, requestSourceAccount),
 		SourceChatID:       strings.TrimSpace(record.ChatID),
-		SourceMessageID:    guid,
+		SourceMessageID:    sourceIdentity,
 		Direction:          direction,
 		SourceOccurredAt:   occurredAt.UTC().Format(time.RFC3339),
 		BodyText:           bodyText,
 		ParticipantHandles: normalizeIMessageParticipantHandles(record.ParticipantHandles),
+		AttachmentMetadata: attachmentMetadata,
 	}, iMessageSkipNone, true
 }
 
@@ -223,7 +238,70 @@ func recordIMessageSkip(result *IMessageScanResult, reason iMessageSkipReason) {
 		result.Diagnostics = append(result.Diagnostics, "skipped empty imessage row")
 	case iMessageSkipDeleted:
 		result.Diagnostics = append(result.Diagnostics, "skipped deleted imessage row")
+	case iMessageSkipAlreadySynced:
+		result.Diagnostics = append(result.Diagnostics, "skipped already synced imessage row without reliable edit marker")
 	}
+}
+
+func isReliableIMessageEditRevision(record IMessageRecord) bool {
+	return record.PreviouslySynced && strings.TrimSpace(record.EditMarker) != ""
+}
+
+func iMessageSourceIdentity(record IMessageRecord) string {
+	guid := strings.TrimSpace(record.GUID)
+	if !isReliableIMessageEditRevision(record) {
+		return guid
+	}
+	return guid + "#edit:" + strings.TrimSpace(record.EditMarker)
+}
+
+func projectIMessageAttachmentMetadata(attachments []IMessageAttachment) []IMessageAttachmentMetadata {
+	if len(attachments) == 0 {
+		return nil
+	}
+	out := make([]IMessageAttachmentMetadata, 0, len(attachments))
+	for _, attachment := range attachments {
+		meta := IMessageAttachmentMetadata{
+			AttachmentID:  strings.TrimSpace(attachment.AttachmentID),
+			FilenameBase:  iMessageAttachmentFilenameBase(attachment),
+			MIMEType:      strings.TrimSpace(attachment.MIMEType),
+			UTI:           strings.TrimSpace(attachment.UTI),
+			ByteSize:      attachment.ByteSize,
+			TransferState: strings.TrimSpace(attachment.TransferState),
+		}
+		if hasIMessageAttachmentMetadata(meta) {
+			out = append(out, meta)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func iMessageAttachmentFilenameBase(attachment IMessageAttachment) string {
+	candidate := strings.TrimSpace(attachment.Filename)
+	if candidate == "" {
+		candidate = strings.TrimSpace(attachment.LocalPath)
+	}
+	if candidate == "" {
+		return ""
+	}
+	candidate = strings.ReplaceAll(candidate, "\\", "/")
+	base := path.Base(candidate)
+	if base == "." || base == "/" {
+		return ""
+	}
+	return base
+}
+
+func hasIMessageAttachmentMetadata(meta IMessageAttachmentMetadata) bool {
+	return meta.AttachmentID != "" ||
+		meta.FilenameBase != "" ||
+		meta.MIMEType != "" ||
+		meta.UTI != "" ||
+		meta.ByteSize > 0 ||
+		meta.TransferState != ""
 }
 
 func sourceTimestampForIMessageRecord(record IMessageRecord) (time.Time, bool) {
@@ -446,7 +524,7 @@ func cursorForIMessageRecord(record IMessageRecord) IMessageCursor {
 }
 
 func iMessageRecordTieBreakerIdentity(record IMessageRecord) string {
-	return strings.TrimSpace(record.GUID)
+	return iMessageSourceIdentity(record)
 }
 
 // IMessageStore describes a fixture or production Messages source presented to
