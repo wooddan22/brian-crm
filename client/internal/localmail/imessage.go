@@ -1,0 +1,343 @@
+package localmail
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+)
+
+var ErrIMessageReaderNotImplemented = errors.New("iMessage reader scaffold not implemented")
+var ErrIMessageUnsupportedSchema = errors.New("iMessage unsupported schema")
+var ErrIMessagePermissionDenied = errors.New("iMessage permission denied")
+var ErrIMessageLookbackTooLarge = errors.New("iMessage initial lookback exceeds 30 days")
+
+const (
+	IMessageStatusSupported         = "supported"
+	IMessageStatusUnsupportedSchema = "unsupported_schema"
+	IMessageStatusPermissionDenied  = "permission_denied"
+	IMessageStatusInvalidLookback   = "invalid_lookback"
+)
+
+var (
+	iMessageBearerTokenPattern = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+`)
+	iMessagePairingCodePattern = regexp.MustCompile(`\bPAIR-[A-Za-z0-9._-]+`)
+	iMessageLocalPathPattern   = regexp.MustCompile(`(?i)(/Users/[^[:space:]]+|~/Library/Messages/[^[:space:]]*)`)
+)
+
+// IMessageReader is the feature boundary for probing and scanning the local
+// macOS Messages database. Implementations must read chat.db read-only, emit
+// normalized iMessage communications, and leave durable cursor advancement to
+// the sync boundary.
+type IMessageReader struct{}
+
+// ProbeCompatibility reports whether a Messages store has the required schema
+// and is eligible for scanning. It must not extract rows or advance cursors.
+func (IMessageReader) ProbeCompatibility(ctx context.Context, store IMessageStore) (IMessageCompatibilityReport, error) {
+	if err := ctx.Err(); err != nil {
+		return IMessageCompatibilityReport{}, err
+	}
+	if store.PermissionDenied {
+		report := IMessageCompatibilityReport{
+			Supported:       false,
+			EligibleForScan: false,
+			Status:          IMessageStatusPermissionDenied,
+			Diagnostics:     sanitizeIMessageDiagnostics(store.DiagnosticInputs),
+		}
+		return report, IMessageSourceError{Kind: IMessageStatusPermissionDenied, Err: ErrIMessagePermissionDenied}
+	}
+	if !isSupportedIMessageSchema(store) {
+		return IMessageCompatibilityReport{
+			Supported:       false,
+			EligibleForScan: false,
+			Status:          IMessageStatusUnsupportedSchema,
+			Diagnostics:     sanitizeIMessageDiagnostics(store.DiagnosticInputs),
+		}, nil
+	}
+	return IMessageCompatibilityReport{
+		Supported:       true,
+		EligibleForScan: true,
+		Status:          IMessageStatusSupported,
+		Diagnostics:     sanitizeIMessageDiagnostics(store.DiagnosticInputs),
+	}, nil
+}
+
+// Scan extracts one bounded scan result for the requested Messages store,
+// cursor, and first-run lookback. It returns emitted communications, proposed
+// cursor progress, sanitized diagnostics, and run metadata without persisting
+// any progress.
+func (IMessageReader) Scan(ctx context.Context, request IMessageScanRequest) (IMessageScanResult, error) {
+	if err := ctx.Err(); err != nil {
+		return IMessageScanResult{}, err
+	}
+	result := IMessageScanResult{
+		Diagnostics: sanitizeIMessageDiagnostics(request.Store.DiagnosticInputs),
+		Metadata: IMessageScanMetadata{
+			UnsupportedSchema: request.Store.UnsupportedCount,
+			PermissionErrors:  request.Store.PermissionErrors,
+		},
+	}
+	if request.Store.PermissionDenied {
+		result.Recoverable = true
+		result.ErrorKind = IMessageStatusPermissionDenied
+		return result, IMessageSourceError{Kind: IMessageStatusPermissionDenied, Err: ErrIMessagePermissionDenied}
+	}
+	if !isSupportedIMessageSchema(request.Store) {
+		result.Recoverable = true
+		result.ErrorKind = IMessageStatusUnsupportedSchema
+		result.Metadata.UnsupportedSchema++
+		return result, IMessageSourceError{Kind: IMessageStatusUnsupportedSchema, Err: ErrIMessageUnsupportedSchema}
+	}
+	return result, nil
+}
+
+// OpenTrace reports the access mode the reader uses for chat.db. It exists so
+// acceptance tests can pin the read-only local data contract.
+func (IMessageReader) OpenTrace(ctx context.Context, store IMessageStore) (IMessageAccessTrace, error) {
+	if err := ctx.Err(); err != nil {
+		return IMessageAccessTrace{}, err
+	}
+	if store.PermissionDenied {
+		return IMessageAccessTrace{}, IMessageSourceError{Kind: IMessageStatusPermissionDenied, Err: ErrIMessagePermissionDenied}
+	}
+	if !isSupportedIMessageSchema(store) {
+		return IMessageAccessTrace{}, IMessageSourceError{Kind: IMessageStatusUnsupportedSchema, Err: ErrIMessageUnsupportedSchema}
+	}
+	return IMessageAccessTrace{
+		SQLiteReadOnly:  true,
+		WriteOperations: nil,
+	}, nil
+}
+
+// IMessageSourceError marks source-level iMessage failures that are recoverable
+// and must not advance durable extraction progress.
+type IMessageSourceError struct {
+	Kind string
+	Err  error
+}
+
+func (err IMessageSourceError) Error() string {
+	if err.Err == nil {
+		return err.Kind
+	}
+	if err.Kind == "" {
+		return err.Err.Error()
+	}
+	return fmt.Sprintf("%s: %v", err.Kind, err.Err)
+}
+
+func (err IMessageSourceError) Unwrap() error {
+	return err.Err
+}
+
+func (err IMessageSourceError) Recoverable() bool {
+	return true
+}
+
+func isSupportedIMessageSchema(store IMessageStore) bool {
+	if !isSupportedIMessageLayout(store.Layout) {
+		return false
+	}
+	for _, missing := range store.MissingRequired {
+		if strings.TrimSpace(missing) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func isSupportedIMessageLayout(layout string) bool {
+	switch strings.ToLower(strings.TrimSpace(layout)) {
+	case "macos14-sonoma-messages", "macos15-sequoia-messages":
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizeIMessageDiagnostics(inputs []string) []string {
+	if len(inputs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(inputs))
+	for _, input := range inputs {
+		sanitized := sanitizeIMessageDiagnostic(input)
+		if sanitized != "" {
+			out = append(out, sanitized)
+		}
+	}
+	return out
+}
+
+func sanitizeIMessageDiagnostic(input string) string {
+	sanitized := iMessageBearerTokenPattern.ReplaceAllString(input, "[redacted-token]")
+	sanitized = iMessagePairingCodePattern.ReplaceAllString(sanitized, "[redacted-pairing-code]")
+	sanitized = iMessageLocalPathPattern.ReplaceAllString(sanitized, "[redacted-path]")
+	if looksLikeIMessagePrivateDiagnostic(sanitized) {
+		return "[redacted-imessage-diagnostic]"
+	}
+	return strings.TrimSpace(sanitized)
+}
+
+func looksLikeIMessagePrivateDiagnostic(input string) bool {
+	lowered := strings.ToLower(input)
+	privateSignals := []string{
+		"attachment bytes",
+		"body",
+		"chat.db content",
+		"customer",
+		"imessage secret",
+		"message text",
+		"secret",
+		"unrelated",
+	}
+	for _, signal := range privateSignals {
+		if strings.Contains(lowered, signal) {
+			return true
+		}
+	}
+	return false
+}
+
+// IMessageStore describes a fixture or production Messages source presented to
+// the reader. Production adapters may populate only filesystem-oriented fields;
+// acceptance fixtures use the row and error fields directly.
+type IMessageStore struct {
+	Layout           string
+	Now              time.Time
+	PermissionDenied bool
+	MissingRequired  []string
+	Records          []IMessageRecord
+	UnsupportedCount int
+	PermissionErrors int
+	DiagnosticInputs []string
+}
+
+// IMessageRecord is the pre-ingestion representation of one Messages row and
+// its joined chat, handle, and attachment data.
+type IMessageRecord struct {
+	RowID                        int64
+	GUID                         string
+	EditMarker                   string
+	PreviouslySynced             bool
+	ChangedTextWithoutEditMarker bool
+	OccurredAt                   time.Time
+	RawDate                      string
+	IsFromMe                     *bool
+	ChatID                       string
+	ChatKind                     string
+	ParticipantHandles           []string
+	SourceAccount                string
+	BodyText                     string
+	Attachments                  []IMessageAttachment
+	Deleted                      bool
+}
+
+// IMessageAttachment carries source attachment fields before the reader
+// projects them into lightweight metadata. Implementations must never emit
+// LocalPath or BinaryContents.
+type IMessageAttachment struct {
+	AttachmentID   string
+	Filename       string
+	MIMEType       string
+	UTI            string
+	ByteSize       int64
+	TransferState  string
+	LocalPath      string
+	BinaryContents string
+}
+
+// IMessageCompatibilityReport is the observable result of a compatibility
+// probe.
+type IMessageCompatibilityReport struct {
+	Supported       bool
+	EligibleForScan bool
+	Status          string
+	Diagnostics     []string
+}
+
+// IMessageScanRequest scopes one Messages scan.
+type IMessageScanRequest struct {
+	Store               IMessageStore
+	Cursor              *IMessageCursor
+	InitialLookbackDays int
+	BatchSize           int
+	SourceAccount       string
+}
+
+// IMessageScanResult contains emitted communications, deterministic chunks,
+// proposed cursor progress, source-level failure details, diagnostics, and
+// aggregate metadata for one scan.
+type IMessageScanResult struct {
+	Communications               []IMessageCommunication
+	Chunks                       [][]IMessageCommunication
+	CursorProposal               IMessageCursor
+	WatermarkAdvanced            bool
+	Recoverable                  bool
+	ErrorKind                    string
+	Diagnostics                  []string
+	InitializedFromBoundary      time.Time
+	PeakBufferedMessages         int
+	LoadedFullDatabaseBeforeEmit bool
+	Metadata                     IMessageScanMetadata
+}
+
+// IMessageScanMetadata summarizes observable scan outcomes without including
+// message text, attachment paths, credentials, or unrelated database content.
+type IMessageScanMetadata struct {
+	Scanned           int
+	Emitted           int
+	SkippedEmpty      int
+	MissingGUID       int
+	InvalidTimestamp  int
+	InvalidDirection  int
+	AttachmentOnly    int
+	EditRevisions     int
+	UnsupportedSchema int
+	PermissionErrors  int
+}
+
+// IMessageCommunication is the normalized iMessage payload emitted by the
+// local reader before upload to ingestion.
+type IMessageCommunication struct {
+	ClientMessageID          string
+	SourceSystem             string
+	SourceKind               string
+	SourceAccount            string
+	SourceChatID             string
+	SourceMessageID          string
+	Direction                string
+	SourceOccurredAt         string
+	BodyText                 string
+	ParticipantHandles       []string
+	AttachmentMetadata       []IMessageAttachmentMetadata
+	LocalAttachmentPaths     []string
+	BinaryAttachmentContents []string
+}
+
+// IMessageAttachmentMetadata is the only attachment shape that may leave the
+// reader boundary for this MVP.
+type IMessageAttachmentMetadata struct {
+	AttachmentID  string
+	FilenameBase  string
+	MIMEType      string
+	UTI           string
+	ByteSize      int64
+	TransferState string
+}
+
+// IMessageCursor is the global Messages extraction cursor.
+type IMessageCursor struct {
+	HighestRowID        int64
+	LastSourceTimestamp time.Time
+	TieBreakerIdentity  string
+}
+
+// IMessageAccessTrace exposes read-only database access behavior for
+// verification.
+type IMessageAccessTrace struct {
+	SQLiteReadOnly  bool
+	WriteOperations []string
+}

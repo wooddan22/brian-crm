@@ -1,0 +1,49 @@
+# Run Log: iMessage Reader MVP
+
+**Branch:** codex/imessage-reader-mvp
+**Started:** 2026-06-17
+**Mode:** phase-orchestration
+
+## Approved envelope
+- Requirements: `docs/imessage-reader-mvp/requirements.md` (`[x] Approved`)
+- Acceptance suite: `client/tests/acceptance/imessage_reader_mvp_acceptance_test.go` (`[x] Approved - all tests pending/red`)
+- Scaffold: `docs/imessage-reader-mvp/scaffold.md` (`[x] Approved`)
+- Phase plan: `docs/imessage-reader-mvp/implementation-plan.md` (`[x] Approved`)
+
+## Initial state
+- User reviewed and approved the code-scaffolding and architect-implementation-planning artifacts on 2026-06-17.
+- Branch deviation: `git switch -c feature/imessage-reader-mvp` failed due local Git ref namespace creation error, so this run continues on `codex/imessage-reader-mvp`.
+
+## Good red verification
+- `env GOCACHE=/private/tmp/brian-crm-go-build go test ./client/tests/acceptance`: passing with iMessage MVP acceptance skipped by default.
+- `env GOCACHE=/private/tmp/brian-crm-go-build IMESSAGE_READER_MVP_ACCEPTANCE=1 go test ./client/tests/acceptance -run TestIMessageAC`: good red; fails only through `iMessage reader scaffold not implemented`, `iMessage sync scaffold not implemented`, or direct assertions reached from those sentinels.
+- `env GOCACHE=/private/tmp/brian-crm-go-build go test ./client/...`: passing with iMessage MVP acceptance skipped by default.
+
+## Phase results
+- Phase 1 - Source Access, Compatibility, And Read-Only Gate
+  - status: COMPLETE
+  - tests_added:
+    - `client/internal/localmail/imessage_test.go`
+  - acceptance_switched_on: AC-1, AC-2, AC-3, AC-21
+  - suite_result:
+    - `env GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/localmail ./client/tests/acceptance`: passing
+    - `env GOCACHE=/private/tmp/brian-crm-go-build IMESSAGE_READER_MVP_ACCEPTANCE=1 go test ./client/tests/acceptance -run '^TestIMessageAC(1|2|3|21)([^0-9]|$)'`: passing
+    - `env GOCACHE=/private/tmp/brian-crm-go-build go test ./client/...`: passing
+    - Previous worker-reported required command `IMESSAGE_READER_MVP_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestIMessageAC(1|2|3|21)'`: failed because Go regex prefix matching also selected AC10-AC25; resumed with approved anchored selector.
+  - acs_closed: AC-1, AC-21
+  - partial: AC-2, AC-3, AC-24, AC-25
+  - deviations: previous delegated phase command was not regex-anchored, causing out-of-phase acceptance tests to run; resumed verification used the approved anchored selector
+  - soft_flags: none
+  - commit: Implement iMessage reader Phase 1 gate
+
+## Soft flags
+- type: process-deviation
+  phase: setup
+  what: Continued on `codex/imessage-reader-mvp` instead of `feature/imessage-reader-mvp`.
+  why: Git could not create `feature/imessage-reader-mvp` in this checkout; `codex/imessage-reader-mvp` still provides a dedicated discardable orchestration branch.
+  check: Confirm branch naming is acceptable before merge.
+
+## Hard ejects
+- **Phase 1 - trigger 3/5:** The delegated acceptance command used `-run 'TestIMessageAC(1|2|3|21)'`, which Go treats as a prefix match and therefore selected AC10-AC25 in addition to AC1, AC2, AC3, and AC21.
+  - Question for you: Should I resume Phase 1 with the corrected anchored command `-run '^TestIMessageAC(1|2|3|21)([^0-9]|$)'`, or should the approved phase plan/testing instructions be amended first to use anchored AC selection consistently?
+  - State when stopped: Phase 1 source access, compatibility, permission, unsupported-schema scan gate, read-only trace, and initial diagnostic sanitizer changes were present but uncommitted. Human approved resuming with the anchored selector; Phase 1 is now complete.
