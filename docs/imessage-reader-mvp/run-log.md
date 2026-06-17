@@ -99,6 +99,25 @@
   - deviations: none
   - soft_flags: none
   - commit: Implement iMessage reader Phase 5 sync safety for AC-23 AC-2 AC-3 AC-19
+- Phase 6 - Observability, Privacy, And Acceptance Integration
+  - status: COMPLETE
+  - tests_added:
+    - `client/internal/localmail/imessage_phase6_test.go`
+    - `client/internal/sync/imessage_test.go`
+    - `client/tests/acceptance/imessage_reader_mvp_acceptance_test.go`
+  - acceptance_switched_on: AC-22, AC-24, AC-25; full AC suite
+  - suite_result:
+    - `env GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/localmail`: passing
+    - `env GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/sync`: passing
+    - `env GOCACHE=/private/tmp/brian-crm-go-build IMESSAGE_READER_MVP_ACCEPTANCE=1 go test ./client/tests/acceptance -run '^TestIMessageAC(22|24|25)([^0-9]|$)'`: passing
+    - `env GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/localmail ./client/internal/sync ./client/tests/acceptance`: passing
+    - `env GOCACHE=/private/tmp/brian-crm-go-build IMESSAGE_READER_MVP_ACCEPTANCE=1 go test ./client/tests/acceptance -run '^TestIMessageAC'`: passing
+    - `env GOCACHE=/private/tmp/brian-crm-go-build go test ./client/...`: passing
+  - acs_closed: AC-22, AC-24, AC-25; final AC-1 through AC-23 confirmation green
+  - partial: none
+  - deviations: none
+  - soft_flags: none
+  - commit: Implement iMessage reader Phase 6 observability privacy for AC-22 AC-24 AC-25
 
 ## Soft flags
 - type: process-deviation

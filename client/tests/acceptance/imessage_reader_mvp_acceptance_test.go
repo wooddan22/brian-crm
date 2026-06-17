@@ -553,6 +553,22 @@ func TestIMessageAC24PrivacySafeDiagnostics(t *testing.T) {
 	for _, diagnostic := range result.Diagnostics {
 		assertNoIMessageForbiddenDiagnostics(t, diagnostic)
 	}
+
+	syncResult, syncErr := newIMessageReaderHarness(t).RunSyncChunk(context.Background(), imessageSyncChunkRequest{
+		Communications: []imessageCommunication{{SourceMessageID: "privacy-guid-401", SourceAccount: "local-device:imessage"}},
+		PreviousCursor: imessageReaderCursor{HighestRowID: 400, TieBreakerIdentity: "privacy-guid-400"},
+		ProposedCursor: imessageReaderCursor{HighestRowID: 401, TieBreakerIdentity: "privacy-guid-401"},
+		Cloud: imessageCloudOutcome{
+			RequestErr: errors.New("Customer iMessage secret should not appear /Users/person/Library/Messages/Attachments/secret.png Bearer raw-token PAIR-SECRET unrelated chat.db content"),
+		},
+	})
+	if syncErr == nil {
+		t.Fatalf("RunSyncChunk() error = nil, want unsafe sync failure")
+	}
+	if syncResult.WatermarkAdvanced {
+		t.Fatalf("sync WatermarkAdvanced = true, want false")
+	}
+	assertNoIMessageForbiddenDiagnostics(t, syncErr.Error())
 }
 
 func TestIMessageAC25ObservabilityMetadataCounts(t *testing.T) {

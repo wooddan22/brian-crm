@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -16,6 +17,12 @@ var ErrIMessageSyncNotImplemented = errors.New("iMessage sync scaffold not imple
 var ErrIMessageSyncUnsafeOutcome = errors.New("iMessage sync unsafe cloud outcome")
 var ErrIMessageSyncSourceFailure = errors.New("iMessage sync source failure")
 var ErrIMessageSyncMissingWatermarkStore = errors.New("iMessage sync watermark store is required")
+
+var (
+	iMessageSyncBearerTokenPattern = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+`)
+	iMessageSyncPairingCodePattern = regexp.MustCompile(`\bPAIR-[A-Za-z0-9._-]+`)
+	iMessageSyncLocalPathPattern   = regexp.MustCompile(`(?i)(/Users/[^[:space:]]+|~/Library/Messages/[^[:space:]]*)`)
+)
 
 // IMessageSyncChunkRequest describes one iMessage upload outcome and proposed
 // global cursor advancement. Implementations must advance progress only when
@@ -236,8 +243,31 @@ func sanitizeIMessageSyncDiagnostic(input string) string {
 	if sanitized == "" {
 		return "[redacted]"
 	}
-	if strings.Contains(strings.ToLower(sanitized), "bearer ") || strings.Contains(sanitized, "PAIR-") {
+	sanitized = iMessageSyncBearerTokenPattern.ReplaceAllString(sanitized, "[redacted-token]")
+	sanitized = iMessageSyncPairingCodePattern.ReplaceAllString(sanitized, "[redacted-pairing-code]")
+	sanitized = iMessageSyncLocalPathPattern.ReplaceAllString(sanitized, "[redacted-path]")
+	if looksLikePrivateIMessageSyncDiagnostic(sanitized) {
 		return "[redacted-sync-diagnostic]"
 	}
 	return sanitized
+}
+
+func looksLikePrivateIMessageSyncDiagnostic(input string) bool {
+	lowered := strings.ToLower(input)
+	privateSignals := []string{
+		"attachment bytes",
+		"body",
+		"chat.db content",
+		"customer",
+		"imessage secret",
+		"message text",
+		"secret",
+		"unrelated",
+	}
+	for _, signal := range privateSignals {
+		if strings.Contains(lowered, signal) {
+			return true
+		}
+	}
+	return false
 }

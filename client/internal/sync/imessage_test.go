@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -234,6 +235,47 @@ func TestRunIMessageSyncChunkScanFailuresDoNotAdvance(t *testing.T) {
 	}
 }
 
+func TestRunIMessageSyncChunkDiagnosticsArePrivacySafe(t *testing.T) {
+	ctx := context.Background()
+	store := watermark.NewSQLiteStore(t.TempDir())
+	previous := testIMessageSyncCursor(100, "m100")
+	proposed := testIMessageSyncCursor(101, "m101")
+	seedIMessageSyncCursor(t, store, "local-device:imessage", previous)
+
+	result, err := RunIMessageSyncChunk(ctx, IMessageSyncChunkRequest{
+		Store:          store,
+		Communications: testIMessageSyncCommunications("local-device:imessage", "m101"),
+		PreviousCursor: previous,
+		ProposedCursor: proposed,
+		Cloud: IMessageCloudOutcome{
+			RequestErr: errors.New("Customer iMessage secret /Users/person/Library/Messages/Attachments/secret.png Bearer raw-token PAIR-SECRET unrelated chat.db content"),
+		},
+	})
+	if !errors.Is(err, ErrIMessageSyncUnsafeOutcome) {
+		t.Fatalf("RunIMessageSyncChunk() error = %v, want ErrIMessageSyncUnsafeOutcome", err)
+	}
+	if result.WatermarkAdvanced {
+		t.Fatalf("WatermarkAdvanced = true, want false")
+	}
+	assertNoPrivateIMessageSyncDiagnostic(t, err.Error())
+
+	sourceFailure := errors.New("message text Customer iMessage secret /Users/person/Library/Messages/Attachments/secret.png Bearer raw-token PAIR-SECRET unrelated chat.db content")
+	result, err = RunIMessageSyncChunk(ctx, IMessageSyncChunkRequest{
+		Store:          store,
+		Communications: testIMessageSyncCommunications("local-device:imessage", "m101"),
+		PreviousCursor: previous,
+		ProposedCursor: proposed,
+		ScanErr:        sourceFailure,
+	})
+	if !errors.Is(err, ErrIMessageSyncSourceFailure) {
+		t.Fatalf("RunIMessageSyncChunk() source failure error = %v, want ErrIMessageSyncSourceFailure", err)
+	}
+	if result.WatermarkAdvanced {
+		t.Fatalf("source failure WatermarkAdvanced = true, want false")
+	}
+	assertNoPrivateIMessageSyncDiagnostic(t, err.Error())
+}
+
 func testIMessageSyncCommunications(account string, ids ...string) []localmail.IMessageCommunication {
 	communications := make([]localmail.IMessageCommunication, 0, len(ids))
 	for _, id := range ids {
@@ -246,6 +288,22 @@ func testIMessageSyncCommunications(account string, ids ...string) []localmail.I
 		})
 	}
 	return communications
+}
+
+func assertNoPrivateIMessageSyncDiagnostic(t *testing.T, surface string) {
+	t.Helper()
+	for _, forbidden := range []string{
+		"Customer iMessage secret",
+		"/Users/person/Library/Messages/Attachments",
+		"Bearer ",
+		"raw-token",
+		"PAIR-",
+		"unrelated chat.db content",
+	} {
+		if strings.Contains(surface, forbidden) {
+			t.Fatalf("sync diagnostic leaked %q in %q", forbidden, surface)
+		}
+	}
 }
 
 func testIMessageSyncCursor(rowID int64, tieBreaker string) localmail.IMessageCursor {

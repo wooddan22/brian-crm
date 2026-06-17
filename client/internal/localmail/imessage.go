@@ -88,6 +88,7 @@ func (IMessageReader) Scan(ctx context.Context, request IMessageScanRequest) (IM
 	if request.Store.PermissionDenied {
 		result.Recoverable = true
 		result.ErrorKind = IMessageStatusPermissionDenied
+		result.Metadata.PermissionErrors++
 		return result, IMessageSourceError{Kind: IMessageStatusPermissionDenied, Err: ErrIMessagePermissionDenied}
 	}
 	if !isSupportedIMessageSchema(request.Store) {
