@@ -51,6 +51,22 @@
   - deviations: none
   - soft_flags: none
   - commit: Implement iMessage reader Phase 2 planner for AC-19 AC-20 AC-22
+- Phase 3 - Core Message Normalization And Safe Skips
+  - status: COMPLETE
+  - tests_added:
+    - `client/internal/localmail/imessage_phase3_test.go`
+  - acceptance_switched_on: AC-4, AC-5, AC-8, AC-9, AC-10, AC-11, AC-12, AC-14, AC-17, AC-18
+  - suite_result:
+    - `env GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/localmail`: passing
+    - `env GOCACHE=/private/tmp/brian-crm-go-build IMESSAGE_READER_MVP_ACCEPTANCE=1 go test ./client/tests/acceptance -run '^TestIMessageAC(4|5|8|9|10|11|12|14|17|18)([^0-9]|$)'`: passing
+    - `env GOCACHE=/private/tmp/brian-crm-go-build IMESSAGE_READER_MVP_ACCEPTANCE=1 go test ./client/tests/acceptance -run '^TestIMessageAC(1|2|3|4|5|8|9|10|11|12|14|17|18|19|20|21|22)([^0-9]|$)'`: passing
+    - `env GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/localmail ./client/tests/acceptance`: passing
+    - `env GOCACHE=/private/tmp/brian-crm-go-build go test ./client/...`: sandbox run failed only because `httptest` local port binding was blocked in `client/internal/api` and `client/internal/appshell`; elevated rerun passed
+  - acs_closed: AC-4, AC-5, AC-8, AC-9, AC-10, AC-11, AC-12, AC-14, AC-17, AC-18
+  - partial: AC-24, AC-25
+  - deviations: none
+  - soft_flags: 1
+  - commit: Implement iMessage reader Phase 3 normalization for AC-4 AC-5 AC-8 AC-12 AC-14 AC-17 AC-18
 
 ## Soft flags
 - type: process-deviation
@@ -58,6 +74,11 @@
   what: Continued on `codex/imessage-reader-mvp` instead of `feature/imessage-reader-mvp`.
   why: Git could not create `feature/imessage-reader-mvp` in this checkout; `codex/imessage-reader-mvp` still provides a dedicated discardable orchestration branch.
   check: Confirm branch naming is acceptable before merge.
+- type: interpretation
+  phase: Phase 3
+  what: Used `local-device:imessage` as the deterministic `source_account` fallback when no source account is available.
+  why: The approved scaffold left the exact fallback string as an implementation-phase decision; the value is stable and local-device scoped.
+  check: Confirm this fallback label is acceptable for downstream grouping and audit displays.
 
 ## Hard ejects
 - **Phase 1 - trigger 3/5:** The delegated acceptance command used `-run 'TestIMessageAC(1|2|3|21)'`, which Go treats as a prefix match and therefore selected AC10-AC25 in addition to AC1, AC2, AC3, and AC21.

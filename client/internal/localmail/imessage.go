@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -127,11 +128,10 @@ func (IMessageReader) Scan(ctx context.Context, request IMessageScanRequest) (IM
 		}
 		result.Metadata.Scanned++
 
-		comm := IMessageCommunication{
-			ClientMessageID: record.GUID,
-			SourceSystem:    "imessage",
-			SourceKind:      "imessage",
-			SourceMessageID: record.GUID,
+		comm, skipReason, ok := normalizeIMessageRecord(record, request.SourceAccount)
+		if !ok {
+			recordIMessageSkip(&result, skipReason)
+			continue
 		}
 		result.Communications = append(result.Communications, comm)
 		result.Metadata.Emitted++
@@ -155,6 +155,157 @@ func (IMessageReader) Scan(ctx context.Context, request IMessageScanRequest) (IM
 	}
 	result.LoadedFullDatabaseBeforeEmit = false
 	return result, nil
+}
+
+type iMessageSkipReason string
+
+const (
+	iMessageSkipNone             iMessageSkipReason = ""
+	iMessageSkipMissingGUID      iMessageSkipReason = "missing_guid"
+	iMessageSkipInvalidTimestamp iMessageSkipReason = "invalid_timestamp"
+	iMessageSkipInvalidDirection iMessageSkipReason = "invalid_direction"
+	iMessageSkipEmpty            iMessageSkipReason = "empty"
+	iMessageSkipDeleted          iMessageSkipReason = "deleted"
+)
+
+func normalizeIMessageRecord(record IMessageRecord, requestSourceAccount string) (IMessageCommunication, iMessageSkipReason, bool) {
+	if record.Deleted {
+		return IMessageCommunication{}, iMessageSkipDeleted, false
+	}
+
+	guid := strings.TrimSpace(record.GUID)
+	if guid == "" {
+		return IMessageCommunication{}, iMessageSkipMissingGUID, false
+	}
+
+	occurredAt, ok := sourceTimestampForIMessageRecord(record)
+	if !ok {
+		return IMessageCommunication{}, iMessageSkipInvalidTimestamp, false
+	}
+
+	direction, ok := directionForIMessageRecord(record)
+	if !ok {
+		return IMessageCommunication{}, iMessageSkipInvalidDirection, false
+	}
+
+	bodyText := strings.TrimSpace(record.BodyText)
+	if bodyText == "" {
+		return IMessageCommunication{}, iMessageSkipEmpty, false
+	}
+
+	return IMessageCommunication{
+		ClientMessageID:    guid,
+		SourceSystem:       "imessage",
+		SourceKind:         "imessage",
+		SourceAccount:      sourceAccountForIMessageRecord(record, requestSourceAccount),
+		SourceChatID:       strings.TrimSpace(record.ChatID),
+		SourceMessageID:    guid,
+		Direction:          direction,
+		SourceOccurredAt:   occurredAt.UTC().Format(time.RFC3339),
+		BodyText:           bodyText,
+		ParticipantHandles: normalizeIMessageParticipantHandles(record.ParticipantHandles),
+	}, iMessageSkipNone, true
+}
+
+func recordIMessageSkip(result *IMessageScanResult, reason iMessageSkipReason) {
+	switch reason {
+	case iMessageSkipMissingGUID:
+		result.Metadata.MissingGUID++
+		result.Diagnostics = append(result.Diagnostics, "skipped imessage row missing guid")
+	case iMessageSkipInvalidTimestamp:
+		result.Metadata.InvalidTimestamp++
+		result.Diagnostics = append(result.Diagnostics, "skipped imessage row invalid timestamp")
+	case iMessageSkipInvalidDirection:
+		result.Metadata.InvalidDirection++
+		result.Diagnostics = append(result.Diagnostics, "skipped imessage row invalid direction")
+	case iMessageSkipEmpty:
+		result.Metadata.SkippedEmpty++
+		result.Diagnostics = append(result.Diagnostics, "skipped empty imessage row")
+	case iMessageSkipDeleted:
+		result.Diagnostics = append(result.Diagnostics, "skipped deleted imessage row")
+	}
+}
+
+func sourceTimestampForIMessageRecord(record IMessageRecord) (time.Time, bool) {
+	rawDate := strings.TrimSpace(record.RawDate)
+	if rawDate != "" {
+		parsed, ok := parseIMessageRawDate(rawDate)
+		if !ok {
+			return time.Time{}, false
+		}
+		if record.OccurredAt.IsZero() {
+			return parsed.UTC(), true
+		}
+	}
+	if record.OccurredAt.IsZero() {
+		return time.Time{}, false
+	}
+	return record.OccurredAt.UTC(), true
+}
+
+func parseIMessageRawDate(rawDate string) (time.Time, bool) {
+	if rawDate == "0" {
+		return time.Time{}, false
+	}
+	if parsed, err := time.Parse(time.RFC3339Nano, rawDate); err == nil {
+		return parsed.UTC(), true
+	}
+	value, err := strconv.ParseInt(rawDate, 10, 64)
+	if err != nil || value <= 0 {
+		return time.Time{}, false
+	}
+	appleEpoch := time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC)
+	if value > 1_000_000_000_000 {
+		return appleEpoch.Add(time.Duration(value)).UTC(), true
+	}
+	return appleEpoch.Add(time.Duration(value) * time.Second).UTC(), true
+}
+
+func directionForIMessageRecord(record IMessageRecord) (string, bool) {
+	if record.IsFromMe == nil {
+		return "", false
+	}
+	if *record.IsFromMe {
+		return "outbound", true
+	}
+	return "inbound", true
+}
+
+func sourceAccountForIMessageRecord(record IMessageRecord, requestSourceAccount string) string {
+	for _, candidate := range []string{record.SourceAccount, requestSourceAccount} {
+		normalized := normalizeIMessageHandle(candidate)
+		if normalized != "" {
+			return normalized
+		}
+	}
+	return "local-device:imessage"
+}
+
+func normalizeIMessageParticipantHandles(handles []string) []string {
+	if len(handles) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(handles))
+	for _, handle := range handles {
+		normalized := normalizeIMessageHandle(handle)
+		if normalized == "" {
+			continue
+		}
+		seen[normalized] = struct{}{}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for handle := range seen {
+		out = append(out, handle)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func normalizeIMessageHandle(handle string) string {
+	return strings.ToLower(strings.TrimSpace(handle))
 }
 
 // OpenTrace reports the access mode the reader uses for chat.db. It exists so
