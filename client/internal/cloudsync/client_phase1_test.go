@@ -268,7 +268,7 @@ func (t *recordingTransport) UploadBatch(_ context.Context, req UploadBatchReque
 		return UploadBatchResponse{}, t.err
 	}
 	if t.response.StatusCode == 0 {
-		return UploadBatchResponse{StatusCode: http.StatusOK}, nil
+		return UploadBatchResponse{StatusCode: http.StatusOK, Results: synthesizedCreatedResults(req.Messages)}, nil
 	}
 	return t.response, nil
 }

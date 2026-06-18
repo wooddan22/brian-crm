@@ -210,10 +210,13 @@ type scriptedRetryResponse struct {
 func (t *scriptedRetryTransport) UploadBatch(_ context.Context, req UploadBatchRequest) (UploadBatchResponse, error) {
 	t.requests = append(t.requests, req)
 	if len(t.responses) == 0 {
-		return UploadBatchResponse{StatusCode: http.StatusOK}, nil
+		return UploadBatchResponse{StatusCode: http.StatusOK, Results: synthesizedCreatedResults(req.Messages)}, nil
 	}
 	next := t.responses[0]
 	t.responses = t.responses[1:]
+	if next.response.StatusCode == http.StatusOK && len(next.response.Results) == 0 {
+		next.response.Results = synthesizedCreatedResults(req.Messages)
+	}
 	return next.response, next.err
 }
 

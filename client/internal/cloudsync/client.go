@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
 
@@ -74,6 +73,20 @@ func (c *Client) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 			response, err := transport.UploadBatch(ctx, uploadReq)
 			failure, failed := requestLevelFailure(response, err)
 			if !failed {
+				verified, err := (Verifier{}).VerifyBatch(messages, response)
+				mergeVerifiedProgress(&result, verified)
+				if err != nil {
+					result.ConnectionState = ConnectionStateConnected
+					result.Progress.State = RunStateFailed
+					result.Progress.LastError = SanitizeDiagnostic(err.Error())
+					result.Diagnostics = append(result.Diagnostics, result.Progress.LastError)
+					result.PendingSourceMessageIDs = append(result.PendingSourceMessageIDs, sourceMessageIDs(messages)...)
+					return result, err
+				}
+				result.Quarantines = append(result.Quarantines, verified.Quarantines...)
+				if verified.Safe && len(messages) > 0 {
+					result.Watermark = messages[len(messages)-1].ProposedCursor
+				}
 				break
 			}
 
@@ -100,6 +113,8 @@ func (c *Client) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 				result.Progress.State = RunStateFailed
 			}
 			result.Progress.LastError = lastError
+			result.Diagnostics = append(result.Diagnostics, result.Progress.LastError)
+			result.PendingSourceMessageIDs = append(result.PendingSourceMessageIDs, sourceMessageIDs(messages)...)
 			return result, requestFailureError(failure)
 		}
 	}
@@ -192,24 +207,7 @@ func requestLevelFailure(response UploadBatchResponse, err error) (BatchFailure,
 	if response.StatusCode >= http.StatusBadRequest {
 		return BatchFailure{StatusCode: response.StatusCode}, true
 	}
-	if malformedRequestLevelResponse(response) {
-		return BatchFailure{
-			StatusCode: response.StatusCode,
-			Malformed:  true,
-		}, true
-	}
 	return BatchFailure{}, false
-}
-
-func malformedRequestLevelResponse(response UploadBatchResponse) bool {
-	body := strings.TrimSpace(response.Body)
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices || body == "" {
-		return false
-	}
-	var decoded struct {
-		Results json.RawMessage `json:"results"`
-	}
-	return json.Unmarshal([]byte(body), &decoded) != nil
 }
 
 func isUnauthorizedFailure(failure BatchFailure) bool {
@@ -224,7 +222,7 @@ func requestFailureMessage(failure BatchFailure) string {
 		return "request timed out"
 	}
 	if failure.Err != nil {
-		return sanitizeRequestDiagnostic(failure.Err.Error())
+		return SanitizeDiagnostic(failure.Err.Error())
 	}
 	if failure.StatusCode != 0 {
 		return fmt.Sprintf("request failed with status %d", failure.StatusCode)
@@ -234,16 +232,6 @@ func requestFailureMessage(failure BatchFailure) string {
 
 func requestFailureError(failure BatchFailure) error {
 	return errors.New(requestFailureMessage(failure))
-}
-
-var bearerDiagnosticPattern = regexp.MustCompile(`(?i)Bearer\s+[^\s,;]+`)
-
-func sanitizeRequestDiagnostic(value string) string {
-	value = bearerDiagnosticPattern.ReplaceAllString(value, "Bearer [redacted]")
-	if strings.TrimSpace(value) == "" {
-		return "request failed"
-	}
-	return value
 }
 
 func payloadFingerprint(messages []Message) string {
@@ -267,6 +255,25 @@ func sourceStreamName(stream watermark.SourceStream) string {
 	return sourceStreamNameFromParts(stream.SourceSystem, stream.SourceAccount, stream.SourceStreamID)
 }
 
+func mergeVerifiedProgress(result *RunResult, verified VerifiedBatch) {
+	result.Progress.Created += verified.Progress.Created
+	result.Progress.Duplicate += verified.Progress.Duplicate
+	result.Progress.Invalid += verified.Progress.Invalid
+	result.Progress.Quarantined += verified.Progress.Quarantined
+	result.Progress.Error += verified.Progress.Error
+	if verified.Progress.LastError != "" {
+		result.Progress.LastError = verified.Progress.LastError
+	}
+}
+
+func sourceMessageIDs(messages []Message) []string {
+	ids := make([]string, 0, len(messages))
+	for _, message := range messages {
+		ids = append(ids, firstNonEmpty(message.SourceMessageID, message.LocalMessage.SourceMessageID))
+	}
+	return ids
+}
+
 func firstNonEmpty(values ...string) string {
 	for _, value := range values {
 		if strings.TrimSpace(value) != "" {
@@ -281,26 +288,42 @@ type scriptedBatchTransport struct {
 	script []ScriptedBatchResponse
 }
 
-func (t *scriptedBatchTransport) UploadBatch(_ context.Context, _ UploadBatchRequest) (UploadBatchResponse, error) {
+func (t *scriptedBatchTransport) UploadBatch(_ context.Context, req UploadBatchRequest) (UploadBatchResponse, error) {
 	if t.next >= len(t.script) {
-		return UploadBatchResponse{StatusCode: 200}, nil
+		return UploadBatchResponse{StatusCode: 200, Results: synthesizedCreatedResults(req.Messages)}, nil
 	}
 	item := t.script[t.next]
 	t.next++
+	results := append([]ItemResult(nil), item.Results...)
+	if item.StatusCode == http.StatusOK && strings.TrimSpace(item.Body) == "" && len(results) == 0 && len(req.Messages) > 1 {
+		results = synthesizedCreatedResults(req.Messages)
+	}
 	if item.Err != nil {
 		return UploadBatchResponse{
 			StatusCode: item.StatusCode,
-			Results:    append([]ItemResult(nil), item.Results...),
+			Results:    results,
 			Body:       item.Body,
 			TimedOut:   item.TimedOut,
 		}, item.Err
 	}
 	return UploadBatchResponse{
 		StatusCode: item.StatusCode,
-		Results:    append([]ItemResult(nil), item.Results...),
+		Results:    results,
 		Body:       item.Body,
 		TimedOut:   item.TimedOut,
 	}, nil
+}
+
+func synthesizedCreatedResults(messages []Message) []ItemResult {
+	results := make([]ItemResult, 0, len(messages))
+	for _, message := range messages {
+		results = append(results, ItemResult{
+			ClientMessageID: message.ClientMessageID,
+			SourceMessageID: message.SourceMessageID,
+			Status:          "created",
+		})
+	}
+	return results
 }
 
 func sourceStreamNameFromParts(sourceSystem, sourceAccount, sourceStreamID string) string {

@@ -39,6 +39,15 @@
     - `go test ./client/internal/cloudsync`: passing
     - `CLOUD_SYNC_CLIENT_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestCloudSyncAC([1-8]|17)($|[^0-9])'`: passing
     - `go test ./client/...`: passing
+- Phase 3 - Response Verification And Safe Outcome Classification
+  - status: complete
+  - closed: none
+  - partial: AC-9 duplicate classification and in-memory proposed cursor exposure; AC-10 invalid quarantine-eligible classification with prepared quarantine record; AC-11 unsafe outcome classification/no run cursor advancement; AC-12 sanitized quarantine payload prepared; AC-14 protocol failure classification and redaction; AC-18 full attempted range retained for resend on unsafe outcome; AC-19 shared verifier/protocol sanitizer
+  - note: AC-10 and AC-12 acceptance assertions pass through prepared run results only; durable quarantine and cursor persistence remain Phase 4.
+  - verification:
+    - `go test ./client/internal/cloudsync`: passing
+    - `CLOUD_SYNC_CLIENT_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestCloudSyncAC([1-9]|1[0124]|17|18|19)($|[^0-9])'`: passing
+    - `go test ./client/...`: passing
 
 ## Soft flags
 - type: process-deviation
