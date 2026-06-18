@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -42,6 +44,14 @@ func (c *Client) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	}
 
 	transport := c.transport(req)
+	policy := c.retryPolicy()
+	maxAttempts := c.maxAttempts(policy)
+	backoffs, err := policy.BackoffSchedule(maxAttempts)
+	if err != nil {
+		result.Progress.State = RunStateFailed
+		result.Progress.LastError = "retry schedule unavailable"
+		return result, err
+	}
 	batchSize := effectiveBatchSize(req.BatchSize, c.Config.BatchSize)
 	for start := 0; start < len(req.Messages); start += batchSize {
 		end := start + batchSize
@@ -56,15 +66,41 @@ func (c *Client) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 			Messages:            messages,
 			PayloadFingerprint:  payloadFingerprint(messages),
 		}
-		result.Requests = append(result.Requests, uploadReq)
 		result.Progress.State = RunStateUploading
 		result.Progress.Attempted += len(messages)
 
-		if _, err := transport.UploadBatch(ctx, uploadReq); err != nil {
-			result.ConnectionState = ConnectionStateUnreachable
-			result.Progress.State = RunStateFailed
-			result.Progress.LastError = err.Error()
-			return result, err
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
+			result.Requests = append(result.Requests, uploadReq)
+			response, err := transport.UploadBatch(ctx, uploadReq)
+			failure, failed := requestLevelFailure(response, err)
+			if !failed {
+				break
+			}
+
+			if isUnauthorizedFailure(failure) {
+				result.ConnectionState = ConnectionStateUnauthorized
+				result.RequiresUserAction = true
+			}
+
+			lastError := requestFailureMessage(failure)
+			if policy.IsRetryable(failure) && attempt < maxAttempts {
+				result.Progress.State = RunStateRetrying
+				result.Progress.RetriedBatches++
+				result.Progress.LastError = lastError
+				result.Backoffs = append(result.Backoffs, backoffs[attempt-1])
+				continue
+			}
+
+			if result.ConnectionState == ConnectionStateUnknown {
+				result.ConnectionState = ConnectionStateUnreachable
+			}
+			if isUnauthorizedFailure(failure) {
+				result.Progress.State = RunStateUnauthorized
+			} else {
+				result.Progress.State = RunStateFailed
+			}
+			result.Progress.LastError = lastError
+			return result, requestFailureError(failure)
 		}
 	}
 
@@ -75,8 +111,11 @@ func (c *Client) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 
 // BackoffSchedule returns the retry delays that would be used for the supplied
 // total attempt budget.
-func (c *Client) BackoffSchedule(int) ([]time.Duration, error) {
-	return nil, ErrNotImplemented
+func (c *Client) BackoffSchedule(totalAttempts int) ([]time.Duration, error) {
+	if totalAttempts <= 0 {
+		totalAttempts = c.maxAttempts(c.retryPolicy())
+	}
+	return c.retryPolicy().BackoffSchedule(totalAttempts)
 }
 
 func (c *Client) deviceToken(req RunRequest) (string, error) {
@@ -103,6 +142,23 @@ func (c *Client) transport(req RunRequest) BatchTransport {
 	}
 }
 
+func (c *Client) retryPolicy() RetryPolicy {
+	if c.Config.RetryPolicy != nil {
+		return c.Config.RetryPolicy
+	}
+	return StandardRetryPolicy{MaxAttempts: c.Config.MaxAttempts}
+}
+
+func (c *Client) maxAttempts(policy RetryPolicy) int {
+	if c.Config.MaxAttempts > 0 {
+		return c.Config.MaxAttempts
+	}
+	if standard, ok := policy.(StandardRetryPolicy); ok && standard.MaxAttempts > 0 {
+		return standard.MaxAttempts
+	}
+	return DefaultAttempts
+}
+
 func effectiveBatchSize(requestBatchSize, configuredBatchSize int) int {
 	size := requestBatchSize
 	if size <= 0 {
@@ -123,6 +179,71 @@ func normalizeToken(token string) (string, error) {
 		return "", errors.New("device token is required")
 	}
 	return token, nil
+}
+
+func requestLevelFailure(response UploadBatchResponse, err error) (BatchFailure, bool) {
+	if err != nil || response.TimedOut {
+		return BatchFailure{
+			StatusCode: response.StatusCode,
+			Err:        err,
+			TimedOut:   response.TimedOut,
+		}, true
+	}
+	if response.StatusCode >= http.StatusBadRequest {
+		return BatchFailure{StatusCode: response.StatusCode}, true
+	}
+	if malformedRequestLevelResponse(response) {
+		return BatchFailure{
+			StatusCode: response.StatusCode,
+			Malformed:  true,
+		}, true
+	}
+	return BatchFailure{}, false
+}
+
+func malformedRequestLevelResponse(response UploadBatchResponse) bool {
+	body := strings.TrimSpace(response.Body)
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices || body == "" {
+		return false
+	}
+	var decoded struct {
+		Results json.RawMessage `json:"results"`
+	}
+	return json.Unmarshal([]byte(body), &decoded) != nil
+}
+
+func isUnauthorizedFailure(failure BatchFailure) bool {
+	return failure.StatusCode == http.StatusUnauthorized || failure.StatusCode == http.StatusForbidden
+}
+
+func requestFailureMessage(failure BatchFailure) string {
+	if failure.Malformed {
+		return "malformed request-level response"
+	}
+	if failure.TimedOut {
+		return "request timed out"
+	}
+	if failure.Err != nil {
+		return sanitizeRequestDiagnostic(failure.Err.Error())
+	}
+	if failure.StatusCode != 0 {
+		return fmt.Sprintf("request failed with status %d", failure.StatusCode)
+	}
+	return "request failed"
+}
+
+func requestFailureError(failure BatchFailure) error {
+	return errors.New(requestFailureMessage(failure))
+}
+
+var bearerDiagnosticPattern = regexp.MustCompile(`(?i)Bearer\s+[^\s,;]+`)
+
+func sanitizeRequestDiagnostic(value string) string {
+	value = bearerDiagnosticPattern.ReplaceAllString(value, "Bearer [redacted]")
+	if strings.TrimSpace(value) == "" {
+		return "request failed"
+	}
+	return value
 }
 
 func payloadFingerprint(messages []Message) string {

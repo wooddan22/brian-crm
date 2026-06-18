@@ -158,6 +158,7 @@ type BatchFailure struct {
 	StatusCode int
 	Err        error
 	TimedOut   bool
+	Malformed  bool
 }
 
 // Progress is the sanitized per-run/source-stream status snapshot.

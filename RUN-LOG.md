@@ -31,6 +31,14 @@
     - `CLOUD_SYNC_CLIENT_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestCloudSyncAC[1-4]($|[^0-9])'`: passing
     - `go test ./client/internal/cloudsync ./client/tests/acceptance`: passing
     - `go test ./client/...`: passing
+- Phase 2 - Retry Policy And Request-Level Failure State
+  - status: complete
+  - closed: AC-5, AC-17
+  - partial: AC-6 retry budget/run watermark unchanged; AC-7 non-retryable request failure/run watermark unchanged; AC-8 unauthorized request state; AC-16 retry/error counts; AC-19 sanitized request/retry errors
+  - verification:
+    - `go test ./client/internal/cloudsync`: passing
+    - `CLOUD_SYNC_CLIENT_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestCloudSyncAC([1-8]|17)($|[^0-9])'`: passing
+    - `go test ./client/...`: passing
 
 ## Soft flags
 - type: process-deviation
