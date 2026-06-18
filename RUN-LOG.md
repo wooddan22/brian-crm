@@ -1,127 +1,96 @@
-# Run Log: Local Watermark Store
+# Run Log: Cloud Sync Client
 
-**Branch:** local-watermark-store
-**Started:** 2026-06-16
+**Branch:** codex/cloud-sync-client-development
+**Started:** 2026-06-18
 **Mode:** phase-orchestration
 
 ## Approved envelope
-- Requirements: `docs/local-watermark-store/requirements.md` (`[x] Approved`)
-- Acceptance suite: `client/tests/acceptance/local_watermark_store_acceptance_test.go`
-- Scaffold: `docs/local-watermark-store/scaffold.md`
-- Phase plan: `docs/local-watermark-store/implementation-plan.md` (`[x] Approved`)
+- Requirements: `docs/cloud-sync-client/requirements.md` (`[x] Approved`)
+- Acceptance suite: `client/tests/acceptance/cloud_sync_client_acceptance_test.go`
+- Testing strategy: `docs/cloud-sync-client/testing-strategy.md` (`[x] Approved - all tests pending/red`)
+- Scaffold: `docs/cloud-sync-client/scaffold.md` (`[x] Approved - scaffold complete, suite at good red`)
+- Phase plan: `docs/cloud-sync-client/implementation-plan.md` (`[x] Approved`)
 
 ## Initial state
-- User stated scaffolding is finished and requested agentic coding.
-- Scaffold document still has unchecked Reviewed/Approved boxes, but records 17/17 acceptance tests resolving and reaching good red.
-- Confirmed good red on 2026-06-16:
-  - `go test ./client/internal/watermark` passed with no test files.
-  - `go test ./client/tests/acceptance` passed with Local Watermark Store acceptance tests skipped by default.
-  - `LOCAL_WATERMARK_STORE_ACCEPTANCE=1 go test ./client/tests/acceptance` failed only through `local watermark store not implemented` scaffold paths.
-- Branch deviation: `git switch -c feature/local-watermark-store` failed due local Git ref namespace creation error, so this run continues on the existing dedicated `local-watermark-store` branch.
+- User stated scaffolding is finished and requested phase orchestration.
+- Confirmed default tests:
+  - `go test ./client/internal/cloudsync ./client/tests/acceptance`: passing
+- Confirmed good red:
+  - `CLOUD_SYNC_CLIENT_ACCEPTANCE=1 go test ./client/tests/acceptance -run TestCloudSync`: failing only through `cloud sync client not implemented` scaffold paths.
+- Branch deviation:
+  - Requested skill branch `feature/cloud-sync-client` could not be created because Git could not create the `feature/*` namespace in this checkout.
+  - Created and continued on `codex/cloud-sync-client-development`, matching the app branch convention and preserving a dedicated discardable branch.
 
 ## Phase results
-- Phase 1 - Stream Cursor Domain And Durable Persistence
-  - status: COMPLETE
-  - tests_added:
-    - `client/internal/watermark/store_test.go`
-  - acceptance_switched_on: AC-1, AC-2, AC-3, AC-4, AC-5
-  - suite_result:
-    - `go test ./client/internal/watermark`: passing
-    - `LOCAL_WATERMARK_STORE_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC[1-5]($|[^0-9])'`: passing
-    - `go test ./client/...`: passing with Local Watermark Store acceptance tests skipped by default
-  - acs_closed: AC-1, AC-2, AC-3, AC-4, AC-5
-  - partial: AC-15 cursor durability via component reopen test; AC-17 recoverable validation errors
-  - deviations: none
-  - soft_flags: none
-- Phase 2 - Batch Advancement And Quarantine Transaction
-  - status: COMPLETE
-  - tests_added:
-    - `client/internal/watermark/store_test.go`
-  - acceptance_switched_on: AC-6, AC-7, AC-8; AC-9 duplicate replay partial
-  - suite_result:
-    - `go test ./client/internal/watermark`: passing
-    - `LOCAL_WATERMARK_STORE_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC[1-9]($|[^0-9])'`: passing
-    - `go test ./client/...`: passing with Local Watermark Store acceptance tests skipped by default
-  - acs_closed: AC-6, AC-7, AC-8
-  - partial: AC-9 duplicate advancement; AC-16 cursor/quarantine atomicity via component rollback tests; AC-17 quarantine diagnostics sanitization
-  - deviations: implemented only the minimal cursor/quarantine portion of `LoadStreamStatus` needed for AC-8 visibility; metadata status remains Phase 3
-  - soft_flags: 1 boundary interpretation recorded below
-- Phase 3 - Sync Run Metadata And Diagnostic Status
-  - status: COMPLETE
-  - tests_added:
-    - `client/internal/watermark/store_test.go`
-  - acceptance_switched_on: AC-10, AC-16; AC-17 partial
-  - suite_result:
-    - `go test ./client/internal/watermark`: passing
-    - `LOCAL_WATERMARK_STORE_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC(10|16|17|[1-9])($|[^0-9])'`: passing
-    - `go test ./client/...`: passing with Local Watermark Store acceptance tests skipped by default
-  - acs_closed: AC-10, AC-16
-  - partial: AC-15 metadata/quarantine durability via component reopen coverage; AC-17 metadata/quarantine diagnostics
-  - deviations: none
-  - soft_flags: 1 acceptance fixture coverage flag recorded below
-- Phase 4 - Per-Stream Concurrency Controls
-  - status: COMPLETE
-  - tests_added:
-    - `client/internal/watermark/store_test.go`
-  - acceptance_switched_on: AC-11, AC-12
-  - suite_result:
-    - `go test ./client/internal/watermark`: passing
-    - `LOCAL_WATERMARK_STORE_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC(11|12|10|16|17|[1-9])($|[^0-9])'`: passing
-    - `go test ./client/...`: passing with Local Watermark Store acceptance tests skipped by default
-  - acs_closed: AC-11, AC-12
-  - reinforced: AC-7, AC-16 stale/unsafe attempts preserve durable cursor
-  - deviations: none
-  - soft_flags: none
-- Phase 5 - Debug Reset And Full Purge
-  - status: COMPLETE
-  - tests_added:
-    - `client/internal/watermark/store_test.go`
-  - acceptance_switched_on: AC-13, AC-14
-  - suite_result:
-    - `go test ./client/internal/watermark`: passing
-    - `LOCAL_WATERMARK_STORE_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC(13|14|11|12|10|16|17|[1-9])($|[^0-9])'`: passing
-    - `go test ./client/...`: passing with Local Watermark Store acceptance tests skipped by default
-  - acs_closed: AC-13, AC-14
-  - reinforced: AC-2 full source-stream scoping for reset and purge
-  - deviations: none
-  - soft_flags: none
-- Phase 6 - Restart Durability And Acceptance Harness Integration
-  - status: COMPLETE
-  - tests_added:
-    - `client/internal/watermark/store_test.go`
-      - `TestRestartReopensSameDataDirectoryAndPreservesFullStreamStatus`
-      - `TestDuplicateReplayAfterRestartAdvancesAndSurvivesSecondReopen`
-      - `TestDiagnosticsRemainRedactedAfterRestartAcrossStatusSurfaces`
-  - acceptance_switched_on: AC-9, AC-15, AC-17; all Local Watermark Store ACs final enabled
-  - suite_result:
-    - `go test ./client/internal/watermark`: passing
-    - `LOCAL_WATERMARK_STORE_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestAC'`: passing
-    - `go test ./client/...`: passing with Local Watermark Store acceptance tests skipped by default
-  - acs_closed: AC-9, AC-15, AC-17
-  - final_confirmation: AC-1 through AC-16
-  - deviations: none
-  - soft_flags: none
+- Phase 1 - Authenticated Upload And Batching
+  - status: complete
+  - closed: AC-1, AC-3, AC-4
+  - partial: AC-2 preflight; AC-16 initial attempted/state fields; AC-19 token omission from missing-token preflight
+  - verification:
+    - `go test ./client/internal/cloudsync`: passing
+    - `CLOUD_SYNC_CLIENT_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestCloudSyncAC[1-4]($|[^0-9])'`: passing
+    - `go test ./client/internal/cloudsync ./client/tests/acceptance`: passing
+    - `go test ./client/...`: passing
+- Phase 2 - Retry Policy And Request-Level Failure State
+  - status: complete
+  - closed: AC-5, AC-17
+  - partial: AC-6 retry budget/run watermark unchanged; AC-7 non-retryable request failure/run watermark unchanged; AC-8 unauthorized request state; AC-16 retry/error counts; AC-19 sanitized request/retry errors
+  - verification:
+    - `go test ./client/internal/cloudsync`: passing
+    - `CLOUD_SYNC_CLIENT_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestCloudSyncAC([1-8]|17)($|[^0-9])'`: passing
+    - `go test ./client/...`: passing
+- Phase 3 - Response Verification And Safe Outcome Classification
+  - status: complete
+  - closed: none
+  - partial: AC-9 duplicate classification and in-memory proposed cursor exposure; AC-10 invalid quarantine-eligible classification with prepared quarantine record; AC-11 unsafe outcome classification/no run cursor advancement; AC-12 sanitized quarantine payload prepared; AC-14 protocol failure classification and redaction; AC-18 full attempted range retained for resend on unsafe outcome; AC-19 shared verifier/protocol sanitizer
+  - note: AC-10 and AC-12 acceptance assertions pass through prepared run results only; durable quarantine and cursor persistence remain Phase 4.
+  - verification:
+    - `go test ./client/internal/cloudsync`: passing
+    - `CLOUD_SYNC_CLIENT_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestCloudSyncAC([1-9]|1[0124]|17|18|19)($|[^0-9])'`: passing
+    - `go test ./client/...`: passing
+- Phase 4 - Watermark, Quarantine, And Per-Batch Advancement
+  - status: complete
+  - closed: AC-6, AC-7, AC-9, AC-10, AC-11, AC-12, AC-13, AC-14, AC-15, AC-18
+  - partial: AC-16 durable counters surfaced; AC-19 quarantine diagnostics sanitized
+  - verification:
+    - `go test ./client/internal/cloudsync`: passing
+    - `CLOUD_SYNC_CLIENT_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestCloudSyncAC([1-9]|1[0-5]|17|18|19)($|[^0-9])'`: passing
+    - `go test ./client/...`: passing
+- Phase 5 - Progress, Redaction, And App/Sync Integration
+  - status: complete
+  - closed: AC-2, AC-8, AC-16, AC-19; final confirmation AC-1 through AC-15, AC-17, AC-18
+  - partial: none
+  - verification:
+    - `go test ./client/internal/cloudsync`: passing
+    - `CLOUD_SYNC_CLIENT_ACCEPTANCE=1 go test ./client/tests/acceptance -run TestCloudSync`: passing
+    - `go test ./client/...`: passing
 
 ## Soft flags
 - type: process-deviation
   phase: setup
-  what: Treated the user's "scaffolding finished" request as approval to proceed despite stale scaffold status checkboxes.
-  why: Requirements and phase plan are approved, scaffold reports good red, and the suite was independently confirmed good red.
-  check: Confirm `docs/local-watermark-store/scaffold.md` status should be marked reviewed/approved.
-- type: process-deviation
-  phase: setup
-  what: Continued on `local-watermark-store` instead of creating `feature/local-watermark-store`.
-  why: The existing branch is dedicated to this feature and Git could not create the requested `feature/*` ref namespace in this checkout.
-  check: Confirm branch naming is acceptable before merge.
+  what: Continued on `codex/cloud-sync-client-development` instead of `feature/cloud-sync-client`.
+  why: Creating `feature/cloud-sync-client` failed before implementation; `codex/cloud-sync-client-development` was created successfully as a dedicated feature branch.
+  check: Accepted by user on 2026-06-18.
+- type: interface-fix
+  phase: Phase 1 - Authenticated Upload And Batching
+  what: Added `HTTPClient *http.Client` to the local `cloudsync.HTTPTransport` seam.
+  why: The adapter needed an injectable HTTP client so Phase 1 could verify canonical request shape with `httptest` without external network I/O.
+  check: Confirm this local transport seam remains acceptable when production wiring is added.
 - type: interpretation
-  phase: Phase 2 - Batch Advancement And Quarantine Transaction
-  what: Implemented minimal `LoadStreamStatus` cursor and quarantine loading so AC-8 can observe persisted quarantines.
-  why: The Phase 2 boundary note explicitly allows this for AC-8 while deferring full metadata/diagnostic repository semantics to Phase 3.
-  check: Ensure Phase 3 extends `LoadStreamStatus` metadata and diagnostics without replacing the Phase 2 cursor/quarantine behavior.
-- type: overfitting
-  phase: Phase 3 - Sync Run Metadata And Diagnostic Status
-  what: AC-16 acceptance fixture reaches rollback through existing incomplete-quarantine validation instead of the injected metadata-write failure path.
-  why: The approved acceptance test still passes without proving metadata transaction participation; Phase 3 added a package-level injected-failure test with complete cursor, quarantine, and metadata payloads.
-  check: Consider strengthening `TestAC16BatchStateWritesAreAtomicAcrossCursorQuarantineAndMetadata` in a later acceptance-suite revision so it requires the injected write failure path.
+  phase: Phase 5 - Progress, Redaction, And App/Sync Integration
+  what: The opt-in Apple Mail `sync.RunWithContext` cloudsync path rejects scans over 100 messages until per-message cursor proposals are available.
+  why: The existing reader exposes only a final scan cursor, and Phase 5 explicitly excluded local reader extraction changes; rejecting oversized opt-in runs avoids unsafe per-batch advancement.
+  check: Decide whether a future reader phase should expose per-message or per-chunk cursor proposals for large Apple Mail cloudsync runs.
 
 ## Hard ejects
+
+## Stage 6 integration verification
+- Full Cloud Sync acceptance:
+  - `CLOUD_SYNC_CLIENT_ACCEPTANCE=1 go test ./client/tests/acceptance -run TestCloudSync -count=1`: passing
+- Full client suite:
+  - `go test ./client/... -count=1`: failed inside the default sandbox because existing and new `httptest` tests could not bind local listener ports.
+  - `go test ./client/... -count=1` with local test server binding allowed: passing
+- Exploratory checks:
+  - `go test ./client/internal/cloudsync -run 'Test(SanitizeDiagnosticRedactsPhase5Surfaces|RunReportsProgressSnapshotsAndSanitizedDiagnostics|RunInvalidWithoutQuarantineDoesNotAdvance|RunMalformedSuccessDoesNotAdvance)' -count=1`: passing
+- Handoff overview:
+  - `docs/cloud-sync-client/handoff-overview.md`

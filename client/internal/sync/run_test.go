@@ -3,10 +3,12 @@ package sync
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
 	"salesdeal/client/internal/api"
+	"salesdeal/client/internal/cloudsync"
 	"salesdeal/client/internal/localmail"
 	"salesdeal/client/internal/watermark"
 )
@@ -83,6 +85,63 @@ func TestRunUploadsReaderMessagesAndAdvancesWatermark(t *testing.T) {
 	}
 }
 
+func TestRunUsesCloudSyncClientWhenConfigured(t *testing.T) {
+	ctx := context.Background()
+	store := watermark.NewSQLiteStore(t.TempDir())
+	cloud := &recordingCloudSyncRunner{
+		result: cloudsync.RunResult{
+			Progress:        cloudsync.Progress{State: cloudsync.RunStateSucceeded},
+			ConnectionState: cloudsync.ConnectionStateConnected,
+		},
+	}
+	uploader := &recordingUploader{}
+
+	err := RunWithContext(ctx, Config{
+		APIBaseURL:         "http://cloud.example.test",
+		AppleMailStore:     runAppleMailStoreFixture("macos14-sonoma", "inbox", "m101"),
+		MailboxID:          "inbox",
+		WatermarkStore:     store,
+		Uploader:           uploader,
+		CloudSyncClient:    cloud,
+		CloudSyncBatchSize: 100,
+	})
+	if err != nil {
+		t.Fatalf("RunWithContext() error = %v", err)
+	}
+	if uploader.called {
+		t.Fatal("legacy uploader was called, want cloudsync coordinator path")
+	}
+	if len(cloud.requests) != 1 {
+		t.Fatalf("cloudsync Run calls = %d, want 1", len(cloud.requests))
+	}
+	req := cloud.requests[0]
+	if req.APIBaseURL != "http://cloud.example.test" {
+		t.Fatalf("APIBaseURL = %q, want configured cloud URL", req.APIBaseURL)
+	}
+	if req.BatchSize != 100 {
+		t.Fatalf("BatchSize = %d, want configured cloud sync batch size", req.BatchSize)
+	}
+	if req.SourceStream != AppleMailSourceStream("work@example.test", "inbox") {
+		t.Fatalf("SourceStream = %#v, want Apple Mail stream", req.SourceStream)
+	}
+	if len(req.Messages) != 1 || req.Messages[0].ClientMessageID == "" || req.Messages[0].ProposedCursor.Version == 0 {
+		t.Fatalf("cloudsync messages = %#v, want normalized message with proposed cursor", req.Messages)
+	}
+	proposed, err := appleMailCursorEnvelope(localmail.AppleMailCursor{
+		MailboxID:             "inbox",
+		HighestRowID:          101,
+		LastSourceTimestamp:   time.Date(2026, 6, 16, 12, 0, 0, 0, time.UTC),
+		TieBreakerMessageID:   "m101",
+		IncludesCompoundParts: true,
+	})
+	if err != nil {
+		t.Fatalf("appleMailCursorEnvelope() error = %v", err)
+	}
+	if !reflect.DeepEqual(req.Messages[0].ProposedCursor, proposed) {
+		t.Fatalf("ProposedCursor = %#v, want scan cursor proposal %#v", req.Messages[0].ProposedCursor, proposed)
+	}
+}
+
 func TestRunRejectsMultiMailboxDurableSync(t *testing.T) {
 	err := RunWithContext(context.Background(), Config{
 		AppleMailStore: localmail.AppleMailStore{
@@ -119,6 +178,17 @@ func (r *recordingAppleMailReader) Scan(ctx context.Context, request localmail.A
 type recordingUploader struct {
 	called   bool
 	messages []localmail.Message
+}
+
+type recordingCloudSyncRunner struct {
+	requests []cloudsync.RunRequest
+	result   cloudsync.RunResult
+	err      error
+}
+
+func (r *recordingCloudSyncRunner) Run(_ context.Context, request cloudsync.RunRequest) (cloudsync.RunResult, error) {
+	r.requests = append(r.requests, request)
+	return r.result, r.err
 }
 
 func (u *recordingUploader) UploadMessages(messages []localmail.Message) ([]api.UploadResult, error) {
