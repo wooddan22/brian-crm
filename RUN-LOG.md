@@ -83,3 +83,14 @@
   check: Decide whether a future reader phase should expose per-message or per-chunk cursor proposals for large Apple Mail cloudsync runs.
 
 ## Hard ejects
+
+## Stage 6 integration verification
+- Full Cloud Sync acceptance:
+  - `CLOUD_SYNC_CLIENT_ACCEPTANCE=1 go test ./client/tests/acceptance -run TestCloudSync -count=1`: passing
+- Full client suite:
+  - `go test ./client/... -count=1`: failed inside the default sandbox because existing and new `httptest` tests could not bind local listener ports.
+  - `go test ./client/... -count=1` with local test server binding allowed: passing
+- Exploratory checks:
+  - `go test ./client/internal/cloudsync -run 'Test(SanitizeDiagnosticRedactsPhase5Surfaces|RunReportsProgressSnapshotsAndSanitizedDiagnostics|RunInvalidWithoutQuarantineDoesNotAdvance|RunMalformedSuccessDoesNotAdvance)' -count=1`: passing
+- Handoff overview:
+  - `docs/cloud-sync-client/handoff-overview.md`
