@@ -4,7 +4,7 @@
 **Overall status:** Completed with flags to review
 
 ## Read this first
-- Branch naming deviated from the phase-orchestration template: `feature/cloud-sync-client` could not be created in this checkout, so the work landed on `codex/cloud-sync-client-development`.
+- Branch naming deviated from the phase-orchestration template: `feature/cloud-sync-client` could not be created in this checkout, so the work landed on `codex/cloud-sync-client-development`. This was accepted by the user on 2026-06-18.
 - `cloudsync.HTTPTransport` now has an injectable `HTTPClient *http.Client` seam so transport tests can use `httptest` and production code can still default to `http.DefaultClient`.
 - The opt-in Apple Mail `sync.RunWithContext` cloud-sync path rejects scans over 100 messages until the reader can provide per-message or per-chunk cursor proposals. This avoids unsafe per-batch cursor advancement from a single final scan cursor.
 - Full uncached `go test ./client/... -count=1` requires permission to bind local `httptest` ports in this environment. It passed after escalation.
@@ -83,7 +83,7 @@
 - None.
 
 ## Soft Flags
-- **process-deviation - setup:** Branch is `codex/cloud-sync-client-development` instead of `feature/cloud-sync-client`.
+- **process-deviation - setup:** Branch is `codex/cloud-sync-client-development` instead of `feature/cloud-sync-client`; accepted by the user on 2026-06-18.
 - **interface-fix - Phase 1:** Added injectable `HTTPClient` to `HTTPTransport`.
 - **interpretation - Phase 5:** Apple Mail cloud-sync integration rejects oversized scans until per-message or per-chunk cursor proposals exist.
 

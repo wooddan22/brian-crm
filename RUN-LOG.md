@@ -70,7 +70,7 @@
   phase: setup
   what: Continued on `codex/cloud-sync-client-development` instead of `feature/cloud-sync-client`.
   why: Creating `feature/cloud-sync-client` failed before implementation; `codex/cloud-sync-client-development` was created successfully as a dedicated feature branch.
-  check: Confirm branch naming is acceptable before merge.
+  check: Accepted by user on 2026-06-18.
 - type: interface-fix
   phase: Phase 1 - Authenticated Upload And Batching
   what: Added `HTTPClient *http.Client` to the local `cloudsync.HTTPTransport` seam.
