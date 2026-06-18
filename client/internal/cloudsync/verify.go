@@ -119,6 +119,7 @@ var diagnosticRedactionPatterns = []diagnosticRedactionPattern{
 	{re: regexp.MustCompile(`(?i)Bearer\s+[A-Za-z0-9._~+/=-]+`), replacement: "[redacted-token]"},
 	{re: regexp.MustCompile(`(?i)\bPAIR-[A-Z0-9-]+\b`), replacement: "[redacted-pairing-code]"},
 	{re: regexp.MustCompile(`(?i)(body_text|body_html|message body|body)\s*[:=]\s*[^;\r\n]+`), replacement: "$1=[redacted-body]"},
+	{re: regexp.MustCompile(`(?i)(body_text|body_html|message body|body)\s+(contained|contains|near|with)\s+[^;\r\n]+`), replacement: "$1 [redacted-body]"},
 	{re: regexp.MustCompile(`/Users/[^/\s,;:]+/[^\s,;]*`), replacement: "[redacted-path]"},
 	{re: regexp.MustCompile(`/private/(var|tmp)/[^\s,;]*`), replacement: "[redacted-path]"},
 	{re: regexp.MustCompile(`[A-Za-z]:\\Users\\[^\\\s,;:]+\\[^\s,;]*`), replacement: "[redacted-path]"},

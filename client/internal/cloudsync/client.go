@@ -39,6 +39,10 @@ func (c *Client) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 		result.ConnectionState = ConnectionStateNotPaired
 		result.Progress.State = RunStateUnauthorized
 		result.Progress.LastError = "device token unavailable"
+		_ = c.recordDiagnostic(ctx, &result, result.Progress.LastError)
+		if err := c.reportProgress(ctx, result.Progress); err != nil {
+			return result, err
+		}
 		return result, nil
 	}
 
@@ -49,6 +53,10 @@ func (c *Client) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	if err != nil {
 		result.Progress.State = RunStateFailed
 		result.Progress.LastError = "retry schedule unavailable"
+		_ = c.recordDiagnostic(ctx, &result, result.Progress.LastError)
+		if reportErr := c.reportProgress(ctx, result.Progress); reportErr != nil {
+			return result, reportErr
+		}
 		return result, err
 	}
 	batchSize := effectiveBatchSize(req.BatchSize, c.Config.BatchSize)
@@ -67,6 +75,9 @@ func (c *Client) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 		}
 		result.Progress.State = RunStateUploading
 		result.Progress.Attempted += len(messages)
+		if err := c.reportProgress(ctx, result.Progress); err != nil {
+			return result, err
+		}
 
 		for attempt := 1; attempt <= maxAttempts; attempt++ {
 			result.Requests = append(result.Requests, uploadReq)
@@ -79,11 +90,20 @@ func (c *Client) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 					result.ConnectionState = ConnectionStateConnected
 					result.Progress.State = RunStateFailed
 					result.Progress.LastError = SanitizeDiagnostic(err.Error())
-					result.Diagnostics = append(result.Diagnostics, result.Progress.LastError)
+					_ = c.recordDiagnostic(ctx, &result, result.Progress.LastError)
+					if reportErr := c.reportProgress(ctx, result.Progress); reportErr != nil {
+						return result, reportErr
+					}
 					result.PendingSourceMessageIDs = append(result.PendingSourceMessageIDs, sourceMessageIDs(messages)...)
 					return result, err
 				}
 				if err := c.advanceVerifiedBatch(ctx, req, &result, messages, verified); err != nil {
+					if reportErr := c.reportProgress(ctx, result.Progress); reportErr != nil {
+						return result, reportErr
+					}
+					return result, err
+				}
+				if err := c.reportProgress(ctx, result.Progress); err != nil {
 					return result, err
 				}
 				break
@@ -99,7 +119,11 @@ func (c *Client) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 				result.Progress.State = RunStateRetrying
 				result.Progress.RetriedBatches++
 				result.Progress.LastError = lastError
+				_ = c.recordDiagnostic(ctx, &result, result.Progress.LastError)
 				result.Backoffs = append(result.Backoffs, backoffs[attempt-1])
+				if err := c.reportProgress(ctx, result.Progress); err != nil {
+					return result, err
+				}
 				continue
 			}
 
@@ -112,7 +136,10 @@ func (c *Client) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 				result.Progress.State = RunStateFailed
 			}
 			result.Progress.LastError = lastError
-			result.Diagnostics = append(result.Diagnostics, result.Progress.LastError)
+			_ = c.recordDiagnostic(ctx, &result, result.Progress.LastError)
+			if err := c.reportProgress(ctx, result.Progress); err != nil {
+				return result, err
+			}
 			result.PendingSourceMessageIDs = append(result.PendingSourceMessageIDs, sourceMessageIDs(messages)...)
 			return result, requestFailureError(failure)
 		}
@@ -120,6 +147,9 @@ func (c *Client) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 
 	result.ConnectionState = ConnectionStateConnected
 	result.Progress.State = RunStateSucceeded
+	if err := c.reportProgress(ctx, result.Progress); err != nil {
+		return result, err
+	}
 	return result, nil
 }
 
@@ -174,6 +204,26 @@ func failDurableAdvance(result *RunResult, verified VerifiedBatch, messages []Me
 	result.Diagnostics = append(result.Diagnostics, result.Progress.LastError)
 	result.PendingSourceMessageIDs = append(result.PendingSourceMessageIDs, sourceMessageIDs(messages)...)
 	return errors.New(result.Progress.LastError)
+}
+
+func (c *Client) reportProgress(ctx context.Context, progress Progress) error {
+	if c.Config.ProgressReporter == nil {
+		return nil
+	}
+	progress.LastError = SanitizeDiagnostic(progress.LastError)
+	return c.Config.ProgressReporter.ReportProgress(ctx, progress)
+}
+
+func (c *Client) recordDiagnostic(ctx context.Context, result *RunResult, value string) error {
+	diagnostic := SanitizeDiagnostic(value)
+	if diagnostic == "" {
+		return nil
+	}
+	result.Diagnostics = append(result.Diagnostics, diagnostic)
+	if c.Config.DiagnosticRecorder == nil {
+		return nil
+	}
+	return c.Config.DiagnosticRecorder.RecordDiagnostic(ctx, diagnostic)
 }
 
 // BackoffSchedule returns the retry delays that would be used for the supplied
@@ -406,6 +456,10 @@ func sourceStreamNameFromParts(sourceSystem, sourceAccount, sourceStreamID strin
 	}
 	if sourceStreamID == "" {
 		return strings.Join(nonEmpty(sourceSystem, sourceAccount), "/")
+	}
+	prefix := strings.Join(nonEmpty(sourceSystem, sourceAccount), "/")
+	if prefix != "" && strings.HasPrefix(sourceStreamID, prefix+"/") {
+		return sourceStreamID
 	}
 	return fmt.Sprintf("%s/%s/%s", sourceSystem, sourceAccount, sourceStreamID)
 }

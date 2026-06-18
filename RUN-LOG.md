@@ -56,6 +56,14 @@
     - `go test ./client/internal/cloudsync`: passing
     - `CLOUD_SYNC_CLIENT_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestCloudSyncAC([1-9]|1[0-5]|17|18|19)($|[^0-9])'`: passing
     - `go test ./client/...`: passing
+- Phase 5 - Progress, Redaction, And App/Sync Integration
+  - status: complete
+  - closed: AC-2, AC-8, AC-16, AC-19; final confirmation AC-1 through AC-15, AC-17, AC-18
+  - partial: none
+  - verification:
+    - `go test ./client/internal/cloudsync`: passing
+    - `CLOUD_SYNC_CLIENT_ACCEPTANCE=1 go test ./client/tests/acceptance -run TestCloudSync`: passing
+    - `go test ./client/...`: passing
 
 ## Soft flags
 - type: process-deviation
@@ -68,5 +76,10 @@
   what: Added `HTTPClient *http.Client` to the local `cloudsync.HTTPTransport` seam.
   why: The adapter needed an injectable HTTP client so Phase 1 could verify canonical request shape with `httptest` without external network I/O.
   check: Confirm this local transport seam remains acceptable when production wiring is added.
+- type: interpretation
+  phase: Phase 5 - Progress, Redaction, And App/Sync Integration
+  what: The opt-in Apple Mail `sync.RunWithContext` cloudsync path rejects scans over 100 messages until per-message cursor proposals are available.
+  why: The existing reader exposes only a final scan cursor, and Phase 5 explicitly excluded local reader extraction changes; rejecting oversized opt-in runs avoids unsafe per-batch advancement.
+  check: Decide whether a future reader phase should expose per-message or per-chunk cursor proposals for large Apple Mail cloudsync runs.
 
 ## Hard ejects

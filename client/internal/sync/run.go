@@ -3,9 +3,11 @@ package sync
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"salesdeal/client/internal/api"
 	"salesdeal/client/internal/auth"
+	"salesdeal/client/internal/cloudsync"
 	"salesdeal/client/internal/localmail"
 	"salesdeal/client/internal/watermark"
 )
@@ -23,6 +25,8 @@ type Config struct {
 	WatermarkStore      watermark.Store
 	Reader              appleMailReader
 	Uploader            messageUploader
+	CloudSyncClient     cloudSyncRunner
+	CloudSyncBatchSize  int
 }
 
 type appleMailReader interface {
@@ -32,6 +36,10 @@ type appleMailReader interface {
 
 type messageUploader interface {
 	UploadMessages([]localmail.Message) ([]api.UploadResult, error)
+}
+
+type cloudSyncRunner interface {
+	Run(context.Context, cloudsync.RunRequest) (cloudsync.RunResult, error)
 }
 
 func Run(cfg Config) error {
@@ -74,6 +82,9 @@ func RunWithContext(ctx context.Context, cfg Config) error {
 	}
 	if cfg.MailboxID == "" && len(scan.ScannedMailboxIDs) > 1 {
 		return fmt.Errorf("%w: top-level apple mail sync requires one mailbox stream per run", watermark.ErrRecoverableLocalState)
+	}
+	if cfg.CloudSyncClient != nil {
+		return runAppleMailWithCloudSync(ctx, cfg, scan)
 	}
 
 	uploader := cfg.Uploader
@@ -119,6 +130,64 @@ func RunWithContext(ctx context.Context, cfg Config) error {
 	return err
 }
 
+func runAppleMailWithCloudSync(ctx context.Context, cfg Config, scan localmail.AppleMailScanResult) error {
+	if len(scan.Messages) > cloudsync.MaxBatchSize {
+		return fmt.Errorf("%w: cloud sync apple mail integration requires per-message cursor proposals for scans over %d messages", watermark.ErrRecoverableLocalState, cloudsync.MaxBatchSize)
+	}
+	previousCursor := appleMailRunPreviousCursor(cfg, scan)
+	initialEnvelope, err := appleMailCursorEnvelope(previousCursor)
+	if err != nil {
+		return err
+	}
+	proposedEnvelope, err := appleMailCursorEnvelope(scan.CursorProposal)
+	if err != nil {
+		return err
+	}
+	stream := AppleMailSourceStream(appleMailRunSourceAccount(scan.Messages), appleMailRunMailboxID(cfg, scan))
+	_, err = cfg.CloudSyncClient.Run(ctx, cloudsync.RunRequest{
+		APIBaseURL:    cfg.APIBaseURL,
+		BatchSize:     cloudSyncBatchSizeForRun(cfg, len(scan.Messages)),
+		SourceStream:  stream,
+		InitialCursor: initialEnvelope,
+		Messages:      cloudSyncMessagesFromAppleMail(scan.Messages, proposedEnvelope),
+	})
+	return err
+}
+
+func cloudSyncBatchSizeForRun(cfg Config, messageCount int) int {
+	if cfg.CloudSyncBatchSize > 0 {
+		return cfg.CloudSyncBatchSize
+	}
+	if cfg.BatchSize > 0 {
+		return cfg.BatchSize
+	}
+	return messageCount
+}
+
+func cloudSyncMessagesFromAppleMail(messages []localmail.Message, proposedCursor watermark.CursorEnvelope) []cloudsync.Message {
+	items := make([]cloudsync.Message, 0, len(messages))
+	for _, message := range messages {
+		items = append(items, cloudsync.Message{
+			LocalMessage:    message,
+			ClientMessageID: cloudSyncClientMessageID(message),
+			SourceMessageID: firstNonEmptySync(message.SourceMessageID, message.ClientMessageID),
+			ProposedCursor:  proposedCursor,
+		})
+	}
+	return items
+}
+
+func cloudSyncClientMessageID(message localmail.Message) string {
+	if strings.TrimSpace(message.ClientMessageID) != "" {
+		return strings.TrimSpace(message.ClientMessageID)
+	}
+	return strings.Join([]string{
+		strings.TrimSpace(message.SourceSystem),
+		strings.TrimSpace(message.SourceAccount),
+		strings.TrimSpace(message.SourceMessageID),
+	}, ":")
+}
+
 func appleMailRunPreviousCursor(cfg Config, scan localmail.AppleMailScanResult) localmail.AppleMailCursor {
 	if cfg.AppleMailCursor != nil {
 		return *cfg.AppleMailCursor
@@ -143,6 +212,15 @@ func appleMailRunSourceAccount(messages []localmail.Message) string {
 	for _, message := range messages {
 		if message.SourceAccount != "" {
 			return message.SourceAccount
+		}
+	}
+	return ""
+}
+
+func firstNonEmptySync(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
 		}
 	}
 	return ""
