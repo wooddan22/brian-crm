@@ -48,6 +48,14 @@
     - `go test ./client/internal/cloudsync`: passing
     - `CLOUD_SYNC_CLIENT_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestCloudSyncAC([1-9]|1[0124]|17|18|19)($|[^0-9])'`: passing
     - `go test ./client/...`: passing
+- Phase 4 - Watermark, Quarantine, And Per-Batch Advancement
+  - status: complete
+  - closed: AC-6, AC-7, AC-9, AC-10, AC-11, AC-12, AC-13, AC-14, AC-15, AC-18
+  - partial: AC-16 durable counters surfaced; AC-19 quarantine diagnostics sanitized
+  - verification:
+    - `go test ./client/internal/cloudsync`: passing
+    - `CLOUD_SYNC_CLIENT_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestCloudSyncAC([1-9]|1[0-5]|17|18|19)($|[^0-9])'`: passing
+    - `go test ./client/...`: passing
 
 ## Soft flags
 - type: process-deviation
