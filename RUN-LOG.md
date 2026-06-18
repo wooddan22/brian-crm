@@ -22,6 +22,15 @@
   - Created and continued on `codex/cloud-sync-client-development`, matching the app branch convention and preserving a dedicated discardable branch.
 
 ## Phase results
+- Phase 1 - Authenticated Upload And Batching
+  - status: complete
+  - closed: AC-1, AC-3, AC-4
+  - partial: AC-2 preflight; AC-16 initial attempted/state fields; AC-19 token omission from missing-token preflight
+  - verification:
+    - `go test ./client/internal/cloudsync`: passing
+    - `CLOUD_SYNC_CLIENT_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestCloudSyncAC[1-4]($|[^0-9])'`: passing
+    - `go test ./client/internal/cloudsync ./client/tests/acceptance`: passing
+    - `go test ./client/...`: passing
 
 ## Soft flags
 - type: process-deviation
@@ -29,6 +38,10 @@
   what: Continued on `codex/cloud-sync-client-development` instead of `feature/cloud-sync-client`.
   why: Creating `feature/cloud-sync-client` failed before implementation; `codex/cloud-sync-client-development` was created successfully as a dedicated feature branch.
   check: Confirm branch naming is acceptable before merge.
+- type: interface-fix
+  phase: Phase 1 - Authenticated Upload And Batching
+  what: Added `HTTPClient *http.Client` to the local `cloudsync.HTTPTransport` seam.
+  why: The adapter needed an injectable HTTP client so Phase 1 could verify canonical request shape with `httptest` without external network I/O.
+  check: Confirm this local transport seam remains acceptable when production wiring is added.
 
 ## Hard ejects
-
