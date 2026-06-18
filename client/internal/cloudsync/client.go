@@ -29,7 +29,7 @@ func (c *Client) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 		Watermark:       req.InitialCursor,
 		ConnectionState: ConnectionStateUnknown,
 		Progress: Progress{
-			SourceStream: sourceStreamName(req.SourceStream),
+			SourceStream: sourceStreamName(streamForRun(req, req.Messages)),
 			State:        RunStatePending,
 		},
 	}
@@ -61,7 +61,7 @@ func (c *Client) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 		uploadReq := UploadBatchRequest{
 			APIBaseURL:          firstNonEmpty(req.APIBaseURL, c.Config.APIBaseURL),
 			AuthorizationBearer: token,
-			SourceStream:        req.SourceStream,
+			SourceStream:        streamForRun(req, messages),
 			Messages:            messages,
 			PayloadFingerprint:  payloadFingerprint(messages),
 		}
@@ -74,8 +74,8 @@ func (c *Client) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 			failure, failed := requestLevelFailure(response, err)
 			if !failed {
 				verified, err := (Verifier{}).VerifyBatch(messages, response)
-				mergeVerifiedProgress(&result, verified)
 				if err != nil {
+					mergeVerifiedProgress(&result, verified)
 					result.ConnectionState = ConnectionStateConnected
 					result.Progress.State = RunStateFailed
 					result.Progress.LastError = SanitizeDiagnostic(err.Error())
@@ -83,9 +83,8 @@ func (c *Client) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 					result.PendingSourceMessageIDs = append(result.PendingSourceMessageIDs, sourceMessageIDs(messages)...)
 					return result, err
 				}
-				result.Quarantines = append(result.Quarantines, verified.Quarantines...)
-				if verified.Safe && len(messages) > 0 {
-					result.Watermark = messages[len(messages)-1].ProposedCursor
+				if err := c.advanceVerifiedBatch(ctx, req, &result, messages, verified); err != nil {
+					return result, err
 				}
 				break
 			}
@@ -122,6 +121,59 @@ func (c *Client) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	result.ConnectionState = ConnectionStateConnected
 	result.Progress.State = RunStateSucceeded
 	return result, nil
+}
+
+func (c *Client) advanceVerifiedBatch(ctx context.Context, req RunRequest, result *RunResult, messages []Message, verified VerifiedBatch) error {
+	if !verified.Safe {
+		mergeVerifiedProgress(result, verified)
+		return verified.Error
+	}
+	if len(messages) == 0 {
+		mergeVerifiedProgress(result, verified)
+		return nil
+	}
+	if req.QuarantineFails && len(verified.Quarantines) > 0 {
+		return failDurableAdvance(result, verified, messages, errors.New("durable quarantine failed"))
+	}
+
+	proposed := messages[len(messages)-1].ProposedCursor
+	if c.Config.WatermarkStore != nil {
+		advance, err := c.Config.WatermarkStore.AdvanceAfterBatch(ctx, watermark.BatchAdvance{
+			Stream:         streamForRun(req, messages),
+			ExpectedCursor: result.Watermark,
+			ProposedCursor: proposed,
+			ItemResults:    verified.ItemResults,
+			Quarantines:    verified.Quarantines,
+		})
+		if err != nil {
+			return failDurableAdvance(result, verified, messages, err)
+		}
+		if !advance.Advanced {
+			return failDurableAdvance(result, verified, messages, errors.New("durable watermark advancement rejected"))
+		}
+		result.Watermark = advance.Cursor
+	} else {
+		result.Watermark = proposed
+	}
+
+	mergeVerifiedProgress(result, verified)
+	result.Quarantines = append(result.Quarantines, verified.Quarantines...)
+	return nil
+}
+
+func failDurableAdvance(result *RunResult, verified VerifiedBatch, messages []Message, err error) error {
+	progress := verified.Progress
+	if len(verified.Quarantines) > 0 {
+		progress.Quarantined = 0
+	}
+	progress.Error++
+	progress.LastError = SanitizeDiagnostic(firstNonEmpty(err.Error(), "durable watermark advancement failed"))
+	mergeProgress(result, progress)
+	result.ConnectionState = ConnectionStateConnected
+	result.Progress.State = RunStateFailed
+	result.Diagnostics = append(result.Diagnostics, result.Progress.LastError)
+	result.PendingSourceMessageIDs = append(result.PendingSourceMessageIDs, sourceMessageIDs(messages)...)
+	return errors.New(result.Progress.LastError)
 }
 
 // BackoffSchedule returns the retry delays that would be used for the supplied
@@ -255,14 +307,36 @@ func sourceStreamName(stream watermark.SourceStream) string {
 	return sourceStreamNameFromParts(stream.SourceSystem, stream.SourceAccount, stream.SourceStreamID)
 }
 
+func streamForRun(req RunRequest, messages []Message) watermark.SourceStream {
+	stream := req.SourceStream
+	if len(messages) == 0 {
+		return stream
+	}
+	local := messages[0].LocalMessage
+	if stream.SourceSystem == "" {
+		stream.SourceSystem = local.SourceSystem
+	}
+	if stream.SourceAccount == "" {
+		stream.SourceAccount = local.SourceAccount
+	}
+	if stream.SourceStreamID == "" {
+		stream.SourceStreamID = firstNonEmpty(local.SourceMailbox, local.SourceChatID)
+	}
+	return stream
+}
+
 func mergeVerifiedProgress(result *RunResult, verified VerifiedBatch) {
-	result.Progress.Created += verified.Progress.Created
-	result.Progress.Duplicate += verified.Progress.Duplicate
-	result.Progress.Invalid += verified.Progress.Invalid
-	result.Progress.Quarantined += verified.Progress.Quarantined
-	result.Progress.Error += verified.Progress.Error
-	if verified.Progress.LastError != "" {
-		result.Progress.LastError = verified.Progress.LastError
+	mergeProgress(result, verified.Progress)
+}
+
+func mergeProgress(result *RunResult, progress Progress) {
+	result.Progress.Created += progress.Created
+	result.Progress.Duplicate += progress.Duplicate
+	result.Progress.Invalid += progress.Invalid
+	result.Progress.Quarantined += progress.Quarantined
+	result.Progress.Error += progress.Error
+	if progress.LastError != "" {
+		result.Progress.LastError = progress.LastError
 	}
 }
 
