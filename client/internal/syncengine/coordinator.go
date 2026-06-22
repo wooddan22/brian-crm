@@ -2,6 +2,7 @@ package syncengine
 
 import (
 	"context"
+	"sync"
 	"time"
 )
 
@@ -45,6 +46,8 @@ type CoordinatorDependencies struct {
 // cancellation, and status recording.
 type Coordinator struct {
 	deps CoordinatorDependencies
+	mu   sync.Mutex
+	run  *activeRun
 }
 
 // NewCoordinator constructs the orchestration facade around explicit seams.
@@ -53,15 +56,114 @@ func NewCoordinator(deps CoordinatorDependencies) *Coordinator {
 }
 
 // HandleAction applies one app command or lifecycle event and returns the
-// observable orchestration outcome. Until implemented, it fails loudly.
-func (c *Coordinator) HandleAction(context.Context, Scenario) (OutcomeRecord, error) {
-	return OutcomeRecord{}, ErrNotImplemented
+// observable orchestration outcome.
+func (c *Coordinator) HandleAction(ctx context.Context, scenario Scenario) (OutcomeRecord, error) {
+	if !isPhaseOneRunAction(scenario.Action) {
+		return OutcomeRecord{}, ErrNotImplemented
+	}
+
+	if scenario.ActiveRun {
+		c.ensureActiveRun(scenario)
+	}
+
+	var counters sourceCounters
+	result, err := c.StartRun(ctx, RunRequest{
+		Trigger: triggerForAction(scenario.Action),
+		Now:     scenarioTime(scenario, c.now()),
+		Sources: sourceRunnersForScenario(scenario.Sources, &counters),
+	})
+	if err != nil {
+		return OutcomeRecord{}, err
+	}
+
+	outcome := OutcomeRecord{
+		Trigger:           result.Trigger,
+		Rejected:          result.Rejected,
+		VisibleStatus:     result.VisibleStatus,
+		MailScans:         counters.mailScans,
+		IMessageScans:     counters.imessageScans,
+		Uploads:           counters.uploads,
+		OverallOutcome:    result.Outcome,
+		SourceSummaries:   result.SourceSummaries,
+		RetryEligibleWork: append([]string(nil), result.RetryEligibleWork...),
+		Status:            result.Status,
+	}
+	if !result.Rejected {
+		outcome.RunStarts = 1
+	}
+	if result.Rejected && len(scenario.UnfinishedWork) > 0 {
+		outcome.RetryEligibleWork = append([]string(nil), scenario.UnfinishedWork...)
+	}
+	if result.Rejected && scenario.Action == ActionScheduledTick {
+		outcome.OverallOutcome = OutcomeSkipped
+	}
+	return outcome, nil
 }
 
 // StartRun admits one global run for the requested trigger or reports an
 // already-running/skipped outcome before source or upload side effects occur.
-func (c *Coordinator) StartRun(context.Context, RunRequest) (RunResult, error) {
-	return RunResult{}, ErrNotImplemented
+func (c *Coordinator) StartRun(ctx context.Context, req RunRequest) (RunResult, error) {
+	startedAt := req.Now
+	if startedAt.IsZero() {
+		startedAt = c.now()
+	}
+	status := StatusSnapshot{
+		State:     RunStateSyncing,
+		Trigger:   req.Trigger,
+		StartedAt: startedAt,
+	}
+
+	c.mu.Lock()
+	if c.run != nil {
+		activeStatus := c.run.status
+		c.mu.Unlock()
+		return RunResult{
+			Outcome:       OutcomeAlreadyRunning,
+			Trigger:       req.Trigger,
+			StartedAt:     activeStatus.StartedAt,
+			Rejected:      true,
+			VisibleStatus: VisibleAlreadyRunning,
+			Status:        activeStatus,
+		}, nil
+	}
+	c.run = &activeRun{status: status}
+	c.mu.Unlock()
+
+	result := RunResult{
+		Outcome:   OutcomeSucceeded,
+		Trigger:   req.Trigger,
+		StartedAt: startedAt,
+		Status:    status,
+	}
+	defer func() {
+		c.mu.Lock()
+		if c.run != nil && c.run.status.StartedAt.Equal(startedAt) && c.run.status.Trigger == req.Trigger {
+			c.run = nil
+		}
+		c.mu.Unlock()
+	}()
+
+	for _, source := range req.Sources {
+		c.setActiveSource(source.Name())
+		sourceResult, err := source.RunSource(ctx, SourceRunRequest{Trigger: req.Trigger})
+		if err != nil {
+			result.Outcome = OutcomeFailed
+			result.SourceSummaries = append(result.SourceSummaries, SourceSummary{
+				Name:       source.Name(),
+				Status:     SourceFailed,
+				Diagnostic: err.Error(),
+			})
+			return result, nil
+		}
+		result.SourceSummaries = append(result.SourceSummaries, sourceResult.Summary)
+		if sourceResult.RequiresUserAction {
+			result.RequiresUserAction = true
+		}
+		result.RetryEligibleWork = append(result.RetryEligibleWork, sourceResult.RetryEligibleWork...)
+	}
+
+	result.FinishedAt = c.now()
+	return result, nil
 }
 
 // Stop disables future scheduled runs and asks any active global run to cancel
@@ -80,6 +182,10 @@ func (c *Coordinator) Diagnostics(context.Context) (DiagnosticsSnapshot, error) 
 	return DiagnosticsSnapshot{}, ErrNotImplemented
 }
 
+type activeRun struct {
+	status StatusSnapshot
+}
+
 // RunRequest describes one requested global sync run.
 type RunRequest struct {
 	Trigger Trigger
@@ -96,4 +202,129 @@ type RunResult struct {
 	SourceSummaries    []SourceSummary
 	RequiresUserAction bool
 	RetryEligibleWork  []string
+	Rejected           bool
+	VisibleStatus      VisibleStatus
+	Status             StatusSnapshot
+}
+
+func triggerForAction(action Action) Trigger {
+	switch action {
+	case ActionManual:
+		return TriggerManual
+	case ActionStartup:
+		return TriggerStartup
+	case ActionWake, ActionResume:
+		return TriggerWake
+	case ActionStart, ActionScheduledTick, ActionRunCompleted, ActionSchedule:
+		return TriggerScheduled
+	default:
+		return TriggerScheduled
+	}
+}
+
+func (c *Coordinator) ensureActiveRun(scenario Scenario) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.run != nil {
+		return
+	}
+
+	trigger := scenario.ActiveTrigger
+	if trigger == "" {
+		trigger = triggerForAction(scenario.Action)
+	}
+	startedAt := scenario.StartedAt
+	if startedAt.IsZero() {
+		startedAt = scenarioTime(scenario, c.now())
+	}
+	c.run = &activeRun{status: StatusSnapshot{
+		State:        RunStateSyncing,
+		Trigger:      trigger,
+		StartedAt:    startedAt,
+		ActiveSource: scenario.ActiveSource,
+	}}
+}
+
+func (c *Coordinator) setActiveSource(source SourceName) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.run == nil {
+		return
+	}
+	c.run.status.ActiveSource = source
+}
+
+func (c *Coordinator) now() time.Time {
+	if c.deps.Clock != nil {
+		return c.deps.Clock.Now()
+	}
+	return time.Now()
+}
+
+func isPhaseOneRunAction(action Action) bool {
+	switch action {
+	case ActionManual, ActionStart, ActionStartup, ActionWake, ActionResume, ActionScheduledTick:
+		return true
+	default:
+		return false
+	}
+}
+
+func scenarioTime(scenario Scenario, fallback time.Time) time.Time {
+	if !scenario.Now.IsZero() {
+		return scenario.Now
+	}
+	if !scenario.StartedAt.IsZero() {
+		return scenario.StartedAt
+	}
+	return fallback
+}
+
+type sourceCounters struct {
+	mailScans     int
+	imessageScans int
+	uploads       int
+}
+
+type scenarioSourceRunner struct {
+	script   SourceScript
+	counters *sourceCounters
+}
+
+func sourceRunnersForScenario(scripts []SourceScript, counters *sourceCounters) []SourceRunner {
+	if len(scripts) == 0 {
+		return nil
+	}
+	runners := make([]SourceRunner, 0, len(scripts))
+	for _, script := range scripts {
+		runners = append(runners, scenarioSourceRunner{script: script, counters: counters})
+	}
+	return runners
+}
+
+func (r scenarioSourceRunner) Name() SourceName {
+	return r.script.Name
+}
+
+func (r scenarioSourceRunner) RunSource(context.Context, SourceRunRequest) (SourceRunResult, error) {
+	if r.counters != nil {
+		switch r.script.Name {
+		case SourceAppleMail:
+			r.counters.mailScans++
+		case SourceIMessage:
+			r.counters.imessageScans++
+		}
+		r.counters.uploads++
+	}
+	status := r.script.Status
+	if status == "" {
+		status = SourceSucceeded
+	}
+	return SourceRunResult{
+		Summary: SourceSummary{
+			Name:       r.script.Name,
+			Status:     status,
+			Diagnostic: r.script.Diagnostic,
+		},
+	}, nil
 }

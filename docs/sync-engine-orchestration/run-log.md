@@ -24,6 +24,27 @@
   - `SYNC_ENGINE_ORCHESTRATION_ACCEPTANCE=1 go test ./client/tests/acceptance -run TestSyncEngine -count=1`: failing only through `sync engine orchestration not implemented` scaffold paths.
 
 ## Phase results
+- Phase 1 - Core Run Facade And Single-Run Lock
+  - status: complete
+  - implemented:
+    - `Coordinator.StartRun` admits a single in-memory active run and rejects concurrent triggers before source/upload side effects.
+    - `Coordinator.HandleAction` routes Phase 1 manual/start/startup/wake/resume/scheduled collision scenarios through the coordinator facade.
+    - Acceptance harness now uses the coordinator facade for Phase 1 scenarios.
+    - Active-run rejection returns an already-running visible status and active-run snapshot.
+  - tests added:
+    - `client/internal/syncengine/coordinator_test.go`
+  - acceptance switched on:
+    - AC-7: `TestSyncEngineAC7ManualSyncWhilePaused`
+    - AC-8: `TestSyncEngineAC8ManualSyncRejectedWhileRunning`
+    - AC-9: `TestSyncEngineAC9GlobalSingleRunLock`
+    - AC-21 partial: active-run collision subtests only
+  - verification:
+    - `go test ./client/internal/syncengine -count=1`: pass
+    - `SYNC_ENGINE_ORCHESTRATION_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestSyncEngineAC(7|8|9|21)($|[^0-9])' -count=1`: pass
+    - `go test ./client/internal/syncengine ./client/tests/acceptance -count=1`: pass
+    - `go test ./client/... -count=1`: pass
+  - acs_closed: AC-7, AC-8, AC-9
+  - partial: AC-21 active-run collision skip/no-overlap behavior only
 
 ## Soft flags
 - type: process-deviation
