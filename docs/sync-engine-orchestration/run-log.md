@@ -45,6 +45,34 @@
     - `go test ./client/... -count=1`: pass
   - acs_closed: AC-7, AC-8, AC-9
   - partial: AC-21 active-run collision skip/no-overlap behavior only
+- Phase 2 - Background Scheduler And Catch-Up Triggers
+  - status: complete
+  - implemented:
+    - `CompletionScheduler` now enables/disables background sync through the background preference store and starts immediate scheduled, startup, wake/resume, and scheduled-tick runs through the coordinator run lock.
+    - Scheduler catch-up triggers collapse sleep/restart recovery to one immediate run with no missed-interval queue.
+    - Completion cadence schedules the next run at `completedAt + DefaultInterval`.
+    - Scheduled ticks rejected by the active-run lock are reported as skipped with no queued run.
+    - Production interval remains fixed at `DefaultInterval`; interval override is honored only when marked internal/test.
+    - `Coordinator.HandleAction` routes Phase 2 scheduler actions while preserving Phase 1 manual and collision behavior.
+  - tests added:
+    - `client/internal/syncengine/scheduler_test.go`
+  - acceptance switched on:
+    - AC-1: `TestSyncEngineAC1StartSchedulesImmediateRun`
+    - AC-2: `TestSyncEngineAC2StartupCatchUp`
+    - AC-3: `TestSyncEngineAC3WakeCatchUp`
+    - AC-4: `TestSyncEngineAC4NoMissedIntervalReplay`
+    - AC-5: `TestSyncEngineAC5CompletionBasedCadence`
+    - AC-6: `TestSyncEngineAC6NoOverlappingScheduledRuns`
+    - AC-20: `TestSyncEngineAC20FixedV1Interval`
+    - AC-21 partial: scheduler collision paths only
+  - verification:
+    - `go test ./client/internal/syncengine -run 'TestCompletionScheduler' -count=1`: pass
+    - `go test ./client/internal/syncengine -count=1`: pass
+    - `SYNC_ENGINE_ORCHESTRATION_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestSyncEngineAC([1-9]|20|21)($|[^0-9])' -count=1`: pass
+    - `go test ./client/internal/syncengine ./client/tests/acceptance -count=1`: pass
+    - `go test ./client/... -count=1`: pass with approved Go test execution path for build-cache and local httptest binding access
+  - acs_closed: AC-1, AC-2, AC-3, AC-4, AC-5, AC-6, AC-20
+  - partial: AC-21 scheduler collision skip/no-overlap behavior only
 
 ## Soft flags
 - type: process-deviation

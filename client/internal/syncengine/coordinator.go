@@ -58,7 +58,7 @@ func NewCoordinator(deps CoordinatorDependencies) *Coordinator {
 // HandleAction applies one app command or lifecycle event and returns the
 // observable orchestration outcome.
 func (c *Coordinator) HandleAction(ctx context.Context, scenario Scenario) (OutcomeRecord, error) {
-	if !isPhaseOneRunAction(scenario.Action) {
+	if !isSchedulableAction(scenario.Action) {
 		return OutcomeRecord{}, ErrNotImplemented
 	}
 
@@ -67,6 +67,15 @@ func (c *Coordinator) HandleAction(ctx context.Context, scenario Scenario) (Outc
 	}
 
 	var counters sourceCounters
+	if isSchedulerAction(scenario.Action) {
+		scheduler := c.schedulerForScenario(scenario, &counters)
+		result, err := c.handleSchedulerAction(ctx, scheduler, scenario)
+		if err != nil {
+			return OutcomeRecord{}, err
+		}
+		return scheduleOutcomeRecord(result, counters, scenario), nil
+	}
+
 	result, err := c.StartRun(ctx, RunRequest{
 		Trigger: triggerForAction(scenario.Action),
 		Now:     scenarioTime(scenario, c.now()),
@@ -222,6 +231,93 @@ func triggerForAction(action Action) Trigger {
 	}
 }
 
+func (c *Coordinator) schedulerForScenario(scenario Scenario, counters *sourceCounters) Scheduler {
+	if c.deps.Scheduler != nil {
+		return c.deps.Scheduler
+	}
+
+	var store BackgroundPreferenceStore = c.deps.BackgroundStore
+	if store == nil {
+		store = &scenarioBackgroundPreferenceStore{
+			enabled: scenario.BackgroundEnabled || scenario.PreviouslyEnabled || scenario.ActiveRun,
+		}
+	}
+	interval := scenario.IntervalOverride
+	allowOverride := scenario.InternalOverride
+	if interval == 0 && c.deps.InternalInterval > 0 {
+		interval = c.deps.InternalInterval
+		allowOverride = c.deps.AllowIntervalOverride
+	}
+
+	return &CompletionScheduler{
+		Interval:              interval,
+		AllowIntervalOverride: allowOverride,
+		BackgroundStore:       store,
+		StartRun: func(ctx context.Context, req RunRequest) (RunResult, error) {
+			now := req.Now
+			if now.IsZero() {
+				now = scenarioTime(scenario, c.now())
+			}
+			return c.StartRun(ctx, RunRequest{
+				Trigger: req.Trigger,
+				Now:     now,
+				Sources: sourceRunnersForScenario(scenario.Sources, counters),
+			})
+		},
+	}
+}
+
+func (c *Coordinator) handleSchedulerAction(ctx context.Context, scheduler Scheduler, scenario Scenario) (ScheduleResult, error) {
+	now := scenarioTime(scenario, c.now())
+	switch scenario.Action {
+	case ActionStart:
+		return scheduler.StartBackground(ctx, now)
+	case ActionStartup:
+		return scheduler.OnStartup(ctx, now)
+	case ActionWake, ActionResume:
+		return scheduler.OnWakeOrResume(ctx, now)
+	case ActionScheduledTick:
+		return scheduler.OnScheduledTick(ctx, now)
+	case ActionRunCompleted:
+		completedAt := scenario.CompletedAt
+		if completedAt.IsZero() {
+			completedAt = now
+		}
+		return scheduler.OnRunCompleted(ctx, completedAt)
+	case ActionSchedule:
+		return scheduler.OnRunCompleted(ctx, now)
+	default:
+		return ScheduleResult{}, ErrNotImplemented
+	}
+}
+
+func scheduleOutcomeRecord(result ScheduleResult, counters sourceCounters, scenario Scenario) OutcomeRecord {
+	outcome := OutcomeRecord{
+		BackgroundEnabled: result.BackgroundEnabled,
+		QueuedRuns:        result.QueuedRuns,
+		Trigger:           result.Trigger,
+		ScheduledAfter:    result.NextRunAt,
+		ScheduledInterval: result.Interval,
+		Rejected:          result.Rejected,
+		VisibleStatus:     result.VisibleStatus,
+		MailScans:         counters.mailScans,
+		IMessageScans:     counters.imessageScans,
+		Uploads:           counters.uploads,
+		OverallOutcome:    result.Outcome,
+		Status:            result.Status,
+	}
+	if result.RunStarted {
+		outcome.RunStarts = 1
+	}
+	if result.CatchUpRun {
+		outcome.CatchUpRuns = 1
+	}
+	if result.Rejected && len(scenario.UnfinishedWork) > 0 {
+		outcome.RetryEligibleWork = append([]string(nil), scenario.UnfinishedWork...)
+	}
+	return outcome
+}
+
 func (c *Coordinator) ensureActiveRun(scenario Scenario) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -261,9 +357,18 @@ func (c *Coordinator) now() time.Time {
 	return time.Now()
 }
 
-func isPhaseOneRunAction(action Action) bool {
+func isSchedulableAction(action Action) bool {
 	switch action {
-	case ActionManual, ActionStart, ActionStartup, ActionWake, ActionResume, ActionScheduledTick:
+	case ActionManual, ActionStart, ActionStartup, ActionWake, ActionResume, ActionScheduledTick, ActionRunCompleted, ActionSchedule:
+		return true
+	default:
+		return false
+	}
+}
+
+func isSchedulerAction(action Action) bool {
+	switch action {
+	case ActionStart, ActionStartup, ActionWake, ActionResume, ActionScheduledTick, ActionRunCompleted, ActionSchedule:
 		return true
 	default:
 		return false
@@ -289,6 +394,19 @@ type sourceCounters struct {
 type scenarioSourceRunner struct {
 	script   SourceScript
 	counters *sourceCounters
+}
+
+type scenarioBackgroundPreferenceStore struct {
+	enabled bool
+}
+
+func (s *scenarioBackgroundPreferenceStore) LoadBackgroundEnabled(context.Context) (bool, error) {
+	return s.enabled, nil
+}
+
+func (s *scenarioBackgroundPreferenceStore) SaveBackgroundEnabled(_ context.Context, enabled bool) error {
+	s.enabled = enabled
+	return nil
 }
 
 func sourceRunnersForScenario(scripts []SourceScript, counters *sourceCounters) []SourceRunner {
