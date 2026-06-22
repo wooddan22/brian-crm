@@ -211,3 +211,23 @@
 ## Hard ejects
 
 ## Stage 6 integration verification
+- Full Sync Engine acceptance:
+  - `SYNC_ENGINE_ORCHESTRATION_ACCEPTANCE=1 go test ./client/tests/acceptance -run TestSyncEngine -count=1`: passing
+- Integration slice:
+  - `go test ./client/internal/syncengine ./client/internal/appshell ./client/tests/acceptance -count=1`: failed in default sandbox only because existing `httptest` tests could not bind local listener ports.
+  - `go test ./client/internal/syncengine ./client/internal/appshell ./client/tests/acceptance -count=1` with local test server binding allowed: passing
+- Full client suite:
+  - `go test ./client/... -count=1` with local test server binding allowed: passing
+- Exploratory checks:
+  - `go test ./client/internal/syncengine -run 'TestCoordinator(RejectsTriggersWhileRunActive|RejectedTriggersDoNotInvokeSourceSideEffects|StopDisablesSchedulingAndCancelsActiveContext|CancellationKeepsRunLockUntilSourceFinishes)|TestRedactor|TestMemoryStatusStore' -count=1`: passing
+  - `SYNC_ENGINE_ORCHESTRATION_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestSyncEngineAC(8|9|13|15|17|19|21|22|23)($|[^0-9])' -count=1`: passing
+- Non-functional checks:
+  - AC-20 fixed interval verified by full acceptance suite and scheduler tests.
+  - AC-21 no-overlap/data-integrity preference verified by collision, blocker, cancellation, and acceptance checks.
+  - AC-22 diagnostic redaction verified across status, logs, UI strings, source summaries, and persisted summaries.
+  - AC-23 deterministic source order verified by acceptance and source-runner tests.
+- Verification limits:
+  - `go test -race ./client/internal/syncengine -count=1` could not run in this local Go setup: `runtime/race: package testmain: cannot find package`.
+  - Production Apple Mail, iMessage, real local databases, Keychain, and cloud calls were not exercised; adapter tests use fakes and injected runner slots.
+- Handoff overview:
+  - `docs/sync-engine-orchestration/handoff-overview.md`
