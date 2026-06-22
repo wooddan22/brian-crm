@@ -171,12 +171,191 @@ func TestCoordinatorTriggerSnapshotsAreDeterministic(t *testing.T) {
 	}
 }
 
+func TestCoordinatorSharedBlockersStopRemainingSources(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		blocker     SharedBlocker
+		wantOutcome Outcome
+	}{
+		{name: "missing api url", blocker: BlockerMissingAPIURL, wantOutcome: OutcomeBlocked},
+		{name: "missing token", blocker: BlockerMissingToken, wantOutcome: OutcomeBlocked},
+		{name: "unauthorized", blocker: BlockerUnauthorized, wantOutcome: OutcomeBlocked},
+		{name: "corrupt state", blocker: BlockerCorruptState, wantOutcome: OutcomeBlocked},
+		{name: "dependency unavailable", blocker: BlockerDependencyUnavailable, wantOutcome: OutcomeBlocked},
+		{name: "cancellation", blocker: BlockerCancellation, wantOutcome: OutcomeCanceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mail := &countingSource{name: SourceAppleMail}
+			imessage := &countingSource{name: SourceIMessage}
+			coordinator := NewCoordinator(CoordinatorDependencies{})
+
+			result, err := coordinator.StartRun(context.Background(), RunRequest{
+				Trigger:       TriggerManual,
+				SharedBlocker: tc.blocker,
+				Sources:       []SourceRunner{mail, imessage},
+			})
+			if err != nil {
+				t.Fatalf("StartRun returned error: %v", err)
+			}
+
+			if result.Outcome != tc.wantOutcome {
+				t.Fatalf("Outcome = %q, want %q", result.Outcome, tc.wantOutcome)
+			}
+			if result.SharedBlocker != tc.blocker {
+				t.Fatalf("SharedBlocker = %q, want %q", result.SharedBlocker, tc.blocker)
+			}
+			if mail.calls() != 0 || imessage.calls() != 0 {
+				t.Fatalf("source calls = mail:%d imessage:%d, want preflight blocker to skip all sources", mail.calls(), imessage.calls())
+			}
+		})
+	}
+}
+
+func TestCoordinatorSourceSharedBlockerStopsRemainingSources(t *testing.T) {
+	recorder := &sourceRunRecorder{}
+	coordinator := NewCoordinator(CoordinatorDependencies{})
+
+	result, err := coordinator.StartRun(context.Background(), RunRequest{
+		Trigger: TriggerManual,
+		Sources: []SourceRunner{
+			recordingSource{name: SourceAppleMail, recorder: recorder, sharedBlocker: BlockerDependencyUnavailable},
+			recordingSource{name: SourceIMessage, recorder: recorder},
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartRun returned error: %v", err)
+	}
+
+	if result.Outcome != OutcomeBlocked || result.SharedBlocker != BlockerDependencyUnavailable {
+		t.Fatalf("result = %#v, want dependency blocker", result)
+	}
+	if got, want := recorder.starts(), []SourceName{SourceAppleMail}; !sameSourceNames(got, want) {
+		t.Fatalf("source starts = %#v, want %#v", got, want)
+	}
+}
+
+func TestCoordinatorAuthCloudBlockersPauseFutureScheduledSync(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		request RunRequest
+	}{
+		{name: "401", request: RunRequest{CloudResponseCode: 401}},
+		{name: "403", request: RunRequest{CloudResponseCode: 403}},
+		{name: "revoked", request: RunRequest{RevokedDeviceState: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &memoryBackgroundPreferenceStore{enabled: true}
+			coordinator := NewCoordinator(CoordinatorDependencies{BackgroundStore: store})
+			request := tc.request
+			request.Trigger = TriggerScheduled
+			request.Sources = []SourceRunner{&countingSource{name: SourceAppleMail}}
+
+			result, err := coordinator.StartRun(context.Background(), request)
+			if err != nil {
+				t.Fatalf("StartRun returned error: %v", err)
+			}
+
+			if result.Outcome != OutcomeBlocked || result.SharedBlocker != BlockerUnauthorized {
+				t.Fatalf("result = %#v, want unauthorized blocker", result)
+			}
+			if !result.FutureScheduledPaused || !result.RequiresUserAction {
+				t.Fatalf("FutureScheduledPaused=%v RequiresUserAction=%v, want both true", result.FutureScheduledPaused, result.RequiresUserAction)
+			}
+			if store.enabled {
+				t.Fatal("background store still enabled, want unauthorized state to disable future scheduled sync")
+			}
+		})
+	}
+}
+
+func TestCoordinatorPreflightConfigAndTokenBlockers(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		deps        CoordinatorDependencies
+		wantBlocker SharedBlocker
+	}{
+		{
+			name:        "missing api url",
+			deps:        CoordinatorDependencies{ConfigState: staticConfigState{hasAPIBaseURL: false}, TokenState: staticTokenState{hasDeviceToken: true}},
+			wantBlocker: BlockerMissingAPIURL,
+		},
+		{
+			name:        "missing token",
+			deps:        CoordinatorDependencies{ConfigState: staticConfigState{hasAPIBaseURL: true}, TokenState: staticTokenState{hasDeviceToken: false}},
+			wantBlocker: BlockerMissingToken,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mail := &countingSource{name: SourceAppleMail}
+			coordinator := NewCoordinator(tc.deps)
+
+			result, err := coordinator.StartRun(context.Background(), RunRequest{
+				Trigger: TriggerManual,
+				Sources: []SourceRunner{mail},
+			})
+			if err != nil {
+				t.Fatalf("StartRun returned error: %v", err)
+			}
+
+			if result.Outcome != OutcomeBlocked || result.SharedBlocker != tc.wantBlocker {
+				t.Fatalf("result = %#v, want %s blocker", result, tc.wantBlocker)
+			}
+			if mail.calls() != 0 {
+				t.Fatalf("mail calls = %d, want preflight blocker to skip source", mail.calls())
+			}
+		})
+	}
+}
+
+func TestCoordinatorSourceSpecificFailuresRemainIsolated(t *testing.T) {
+	for _, failure := range []FailureKind{FailureReader, FailurePermission, FailureUpload} {
+		t.Run(string(failure), func(t *testing.T) {
+			recorder := &sourceRunRecorder{}
+			coordinator := NewCoordinator(CoordinatorDependencies{})
+
+			result, err := coordinator.StartRun(context.Background(), RunRequest{
+				Trigger: TriggerManual,
+				Sources: []SourceRunner{
+					recordingSource{name: SourceAppleMail, recorder: recorder, status: SourceFailed, failure: failure},
+					recordingSource{name: SourceIMessage, recorder: recorder},
+				},
+			})
+			if err != nil {
+				t.Fatalf("StartRun returned error: %v", err)
+			}
+
+			if result.SharedBlocker != "" || result.Outcome != OutcomePartialFailure {
+				t.Fatalf("result = %#v, want source-local partial failure", result)
+			}
+			if got, want := recorder.starts(), []SourceName{SourceAppleMail, SourceIMessage}; !sameSourceNames(got, want) {
+				t.Fatalf("source starts = %#v, want %#v", got, want)
+			}
+		})
+	}
+}
+
 type fixedClock struct {
 	now time.Time
 }
 
 func (c fixedClock) Now() time.Time {
 	return c.now
+}
+
+type staticConfigState struct {
+	hasAPIBaseURL bool
+}
+
+func (s staticConfigState) HasAPIBaseURL(context.Context) (bool, error) {
+	return s.hasAPIBaseURL, nil
+}
+
+type staticTokenState struct {
+	hasDeviceToken bool
+}
+
+func (s staticTokenState) HasDeviceToken(context.Context) (bool, error) {
+	return s.hasDeviceToken, nil
 }
 
 type countingSource struct {

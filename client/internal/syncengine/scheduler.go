@@ -18,17 +18,19 @@ type Scheduler interface {
 
 // ScheduleResult describes the observable result of one scheduling decision.
 type ScheduleResult struct {
-	BackgroundEnabled bool
-	RunStarted        bool
-	CatchUpRun        bool
-	QueuedRuns        int
-	Trigger           Trigger
-	NextRunAt         time.Time
-	Interval          time.Duration
-	Outcome           Outcome
-	Rejected          bool
-	VisibleStatus     VisibleStatus
-	Status            StatusSnapshot
+	BackgroundEnabled     bool
+	RunStarted            bool
+	CatchUpRun            bool
+	QueuedRuns            int
+	Trigger               Trigger
+	NextRunAt             time.Time
+	Interval              time.Duration
+	Outcome               Outcome
+	Rejected              bool
+	VisibleStatus         VisibleStatus
+	FutureScheduledPaused bool
+	RequiresUserAction    bool
+	Status                StatusSnapshot
 }
 
 // CompletionScheduler is the v1 completion-based scheduler facade.
@@ -47,7 +49,7 @@ func (s *CompletionScheduler) StartBackground(ctx context.Context, now time.Time
 		}
 	}
 	result, err := s.start(ctx, TriggerScheduled, now)
-	result.BackgroundEnabled = true
+	result.BackgroundEnabled = !result.FutureScheduledPaused
 	return result, err
 }
 
@@ -61,7 +63,7 @@ func (s *CompletionScheduler) OnStartup(ctx context.Context, now time.Time) (Sch
 		return ScheduleResult{Interval: s.effectiveInterval()}, nil
 	}
 	result, err := s.start(ctx, TriggerStartup, now)
-	result.BackgroundEnabled = true
+	result.BackgroundEnabled = !result.FutureScheduledPaused
 	result.CatchUpRun = result.RunStarted
 	return result, err
 }
@@ -76,7 +78,7 @@ func (s *CompletionScheduler) OnWakeOrResume(ctx context.Context, now time.Time)
 		return ScheduleResult{Interval: s.effectiveInterval()}, nil
 	}
 	result, err := s.start(ctx, TriggerWake, now)
-	result.BackgroundEnabled = true
+	result.BackgroundEnabled = !result.FutureScheduledPaused
 	result.CatchUpRun = result.RunStarted
 	return result, err
 }
@@ -91,7 +93,7 @@ func (s *CompletionScheduler) OnScheduledTick(ctx context.Context, now time.Time
 		return ScheduleResult{Interval: s.effectiveInterval(), Outcome: OutcomeSkipped}, nil
 	}
 	result, err := s.start(ctx, TriggerScheduled, now)
-	result.BackgroundEnabled = true
+	result.BackgroundEnabled = !result.FutureScheduledPaused
 	if result.Rejected {
 		result.Outcome = OutcomeSkipped
 	}
@@ -132,13 +134,15 @@ func (s *CompletionScheduler) start(ctx context.Context, trigger Trigger, now ti
 		return ScheduleResult{}, err
 	}
 	return ScheduleResult{
-		RunStarted:    !run.Rejected,
-		Trigger:       trigger,
-		Interval:      s.effectiveInterval(),
-		Outcome:       run.Outcome,
-		Rejected:      run.Rejected,
-		VisibleStatus: run.VisibleStatus,
-		Status:        run.Status,
+		RunStarted:            !run.Rejected,
+		Trigger:               trigger,
+		Interval:              s.effectiveInterval(),
+		Outcome:               run.Outcome,
+		Rejected:              run.Rejected,
+		VisibleStatus:         run.VisibleStatus,
+		FutureScheduledPaused: run.FutureScheduledPaused,
+		RequiresUserAction:    run.RequiresUserAction,
+		Status:                run.Status,
 	}, nil
 }
 

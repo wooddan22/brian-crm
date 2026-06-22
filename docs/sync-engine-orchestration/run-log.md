@@ -98,6 +98,28 @@
     - `go test ./client/... -count=1`: pass with approved Go test execution path for build-cache and local httptest binding access
   - acs_closed: AC-10, AC-11, AC-12, AC-23
   - partial: AC-18 permission failure represented as source failure summary only; final redacted diagnostic wording remains Phase 6
+- Phase 4 - Shared Blockers And Unauthorized Pause
+  - status: complete
+  - implemented:
+    - Coordinator preflight now maps explicit shared blockers, missing API URL, missing token, unauthorized/revoked cloud state, corrupt state, unavailable dependency, and cancellation to run-level blocked/canceled outcomes.
+    - Shared blockers skip remaining source work; source-returned shared blockers stop subsequent sources after recording the current source summary.
+    - Unauthorized, 401, 403, and revoked cloud state disable future scheduled sync and require user action.
+    - Source-specific reader, permission, and upload failures remain source-local partial failures and continue to later sources.
+    - Scheduler results now carry unauthorized pause/user-action state through immediate scheduled runs.
+  - tests added:
+    - `client/internal/syncengine/coordinator_test.go`
+    - `client/internal/syncengine/source_runner_test.go`
+  - acceptance switched on:
+    - AC-13: `TestSyncEngineAC13SharedBlockerStopsCycle`
+    - AC-14: `TestSyncEngineAC14UnauthorizedPausesFutureSync`
+    - AC-21 partial: blocker skip/stop paths only
+  - verification:
+    - `go test ./client/internal/syncengine -count=1`: pass
+    - `SYNC_ENGINE_ORCHESTRATION_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestSyncEngineAC([1-9]|1[0-4]|20|21|23)($|[^0-9])' -count=1`: pass
+    - `go test ./client/internal/syncengine ./client/tests/acceptance -count=1`: pass
+    - `go test ./client/... -count=1`: pass with approved Go test execution path for build-cache and local httptest binding access
+  - acs_closed: AC-13, AC-14
+  - partial: AC-21 blocker skip/stop behavior only
 
 ## Soft flags
 - type: process-deviation
@@ -105,6 +127,11 @@
   what: Used `codex/sync-engine-orchestration-implementation` instead of `feature/sync-engine-orchestration`.
   why: The desktop app branch convention explicitly asks for `codex/` by default; the branch is still a dedicated discardable implementation branch.
   check: Confirm this branch naming is acceptable for review.
+- type: interface-fix
+  phase: Phase 4
+  what: Added phase-local blocker/cloud fields to `RunRequest`, `RunResult`, and `ScheduleResult`.
+  why: Phase 4 needed the coordinator and scheduler seams to carry shared blocker, unauthorized pause, and user-action outcomes without touching approved acceptance tests.
+  check: Confirm these fields match the intended production adapter contract in the final app-shell wiring phase.
 
 ## Hard ejects
 

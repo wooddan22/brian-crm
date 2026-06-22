@@ -77,9 +77,12 @@ func (c *Coordinator) HandleAction(ctx context.Context, scenario Scenario) (Outc
 	}
 
 	result, err := c.StartRun(ctx, RunRequest{
-		Trigger: triggerForScenario(scenario),
-		Now:     scenarioTime(scenario, c.now()),
-		Sources: sourceRunnersForScenario(scenario.Sources, &counters),
+		Trigger:            triggerForScenario(scenario),
+		Now:                scenarioTime(scenario, c.now()),
+		Sources:            sourceRunnersForScenario(scenario.Sources, &counters),
+		SharedBlocker:      scenario.SharedBlocker,
+		CloudResponseCode:  scenario.CloudResponseCode,
+		RevokedDeviceState: scenario.RevokedDeviceState,
 	})
 	if err != nil {
 		return OutcomeRecord{}, err
@@ -96,8 +99,13 @@ func (c *Coordinator) HandleAction(ctx context.Context, scenario Scenario) (Outc
 		SourceSummaries:                  result.SourceSummaries,
 		SourceOrder:                      sourceOrderFromSummaries(result.SourceSummaries),
 		IMessageStartedAfterMailFinished: imessageStartedAfterMailFinished(result.SourceSummaries),
+		FutureScheduledPaused:            result.FutureScheduledPaused,
+		UserActionRequired:               result.RequiresUserAction,
 		RetryEligibleWork:                append([]string(nil), result.RetryEligibleWork...),
 		Status:                           result.Status,
+	}
+	if result.SharedBlocker == BlockerCancellation {
+		outcome.CancellationRequested = true
 	}
 	if !result.Rejected {
 		outcome.RunStarts = 1
@@ -154,6 +162,17 @@ func (c *Coordinator) StartRun(ctx context.Context, req RunRequest) (RunResult, 
 		c.mu.Unlock()
 	}()
 
+	if blocker, requiresUserAction, err := c.initialSharedBlocker(ctx, req); err != nil {
+		return RunResult{}, err
+	} else if blocker != "" {
+		result.SharedBlocker = blocker
+		result.RequiresUserAction = requiresUserAction
+		if err := c.applyBlockerSideEffects(ctx, &result); err != nil {
+			return RunResult{}, err
+		}
+		return result, nil
+	}
+
 	for _, source := range c.sourcesForRun(req.Sources) {
 		c.setActiveSource(source.Name())
 		sourceResult, err := source.RunSource(ctx, SourceRunRequest{Trigger: req.Trigger})
@@ -171,6 +190,16 @@ func (c *Coordinator) StartRun(ctx context.Context, req RunRequest) (RunResult, 
 			result.RequiresUserAction = true
 		}
 		result.RetryEligibleWork = append(result.RetryEligibleWork, sourceResult.RetryEligibleWork...)
+		if sourceResult.SharedBlocker != "" {
+			result.SharedBlocker = sourceResult.SharedBlocker
+			if sourceResult.SharedBlocker == BlockerUnauthorized {
+				result.RequiresUserAction = true
+			}
+			if err := c.applyBlockerSideEffects(ctx, &result); err != nil {
+				return RunResult{}, err
+			}
+			return result, nil
+		}
 	}
 
 	result.Outcome = aggregateOutcome(result.SourceSummaries)
@@ -200,23 +229,28 @@ type activeRun struct {
 
 // RunRequest describes one requested global sync run.
 type RunRequest struct {
-	Trigger Trigger
-	Now     time.Time
-	Sources []SourceRunner
+	Trigger            Trigger
+	Now                time.Time
+	Sources            []SourceRunner
+	SharedBlocker      SharedBlocker
+	CloudResponseCode  int
+	RevokedDeviceState bool
 }
 
 // RunResult is the coordinator-facing terminal result for one global sync run.
 type RunResult struct {
-	Outcome            Outcome
-	Trigger            Trigger
-	StartedAt          time.Time
-	FinishedAt         time.Time
-	SourceSummaries    []SourceSummary
-	RequiresUserAction bool
-	RetryEligibleWork  []string
-	Rejected           bool
-	VisibleStatus      VisibleStatus
-	Status             StatusSnapshot
+	Outcome               Outcome
+	Trigger               Trigger
+	StartedAt             time.Time
+	FinishedAt            time.Time
+	SourceSummaries       []SourceSummary
+	SharedBlocker         SharedBlocker
+	RequiresUserAction    bool
+	FutureScheduledPaused bool
+	RetryEligibleWork     []string
+	Rejected              bool
+	VisibleStatus         VisibleStatus
+	Status                StatusSnapshot
 }
 
 func triggerForAction(action Action) Trigger {
@@ -269,9 +303,12 @@ func (c *Coordinator) schedulerForScenario(scenario Scenario, counters *sourceCo
 				now = scenarioTime(scenario, c.now())
 			}
 			return c.StartRun(ctx, RunRequest{
-				Trigger: req.Trigger,
-				Now:     now,
-				Sources: sourceRunnersForScenario(scenario.Sources, counters),
+				Trigger:            req.Trigger,
+				Now:                now,
+				Sources:            sourceRunnersForScenario(scenario.Sources, counters),
+				SharedBlocker:      scenario.SharedBlocker,
+				CloudResponseCode:  scenario.CloudResponseCode,
+				RevokedDeviceState: scenario.RevokedDeviceState,
 			})
 		},
 	}
@@ -303,18 +340,20 @@ func (c *Coordinator) handleSchedulerAction(ctx context.Context, scheduler Sched
 
 func scheduleOutcomeRecord(result ScheduleResult, counters sourceCounters, scenario Scenario) OutcomeRecord {
 	outcome := OutcomeRecord{
-		BackgroundEnabled: result.BackgroundEnabled,
-		QueuedRuns:        result.QueuedRuns,
-		Trigger:           result.Trigger,
-		ScheduledAfter:    result.NextRunAt,
-		ScheduledInterval: result.Interval,
-		Rejected:          result.Rejected,
-		VisibleStatus:     result.VisibleStatus,
-		MailScans:         counters.mailScans,
-		IMessageScans:     counters.imessageScans,
-		Uploads:           counters.uploads,
-		OverallOutcome:    result.Outcome,
-		Status:            result.Status,
+		BackgroundEnabled:     result.BackgroundEnabled,
+		QueuedRuns:            result.QueuedRuns,
+		Trigger:               result.Trigger,
+		ScheduledAfter:        result.NextRunAt,
+		ScheduledInterval:     result.Interval,
+		Rejected:              result.Rejected,
+		VisibleStatus:         result.VisibleStatus,
+		FutureScheduledPaused: result.FutureScheduledPaused,
+		UserActionRequired:    result.RequiresUserAction,
+		MailScans:             counters.mailScans,
+		IMessageScans:         counters.imessageScans,
+		Uploads:               counters.uploads,
+		OverallOutcome:        result.Outcome,
+		Status:                result.Status,
 	}
 	if result.RunStarted {
 		outcome.RunStarts = 1
@@ -358,6 +397,62 @@ func (c *Coordinator) setActiveSource(source SourceName) {
 		return
 	}
 	c.run.status.ActiveSource = source
+}
+
+func (c *Coordinator) initialSharedBlocker(ctx context.Context, req RunRequest) (SharedBlocker, bool, error) {
+	if req.SharedBlocker != "" {
+		return req.SharedBlocker, req.SharedBlocker == BlockerUnauthorized, nil
+	}
+	if isUnauthorizedCloudState(req.CloudResponseCode, req.RevokedDeviceState) {
+		return BlockerUnauthorized, true, nil
+	}
+	if c.deps.ConfigState != nil {
+		hasAPIBaseURL, err := c.deps.ConfigState.HasAPIBaseURL(ctx)
+		if err != nil {
+			return "", false, err
+		}
+		if !hasAPIBaseURL {
+			return BlockerMissingAPIURL, false, nil
+		}
+	}
+	if c.deps.TokenState != nil {
+		hasDeviceToken, err := c.deps.TokenState.HasDeviceToken(ctx)
+		if err != nil {
+			return "", false, err
+		}
+		if !hasDeviceToken {
+			return BlockerMissingToken, false, nil
+		}
+	}
+	return "", false, nil
+}
+
+func (c *Coordinator) applyBlockerSideEffects(ctx context.Context, result *RunResult) error {
+	if result.SharedBlocker == BlockerCancellation {
+		result.Outcome = OutcomeCanceled
+	} else {
+		result.Outcome = OutcomeBlocked
+	}
+	if result.SharedBlocker == BlockerUnauthorized {
+		result.RequiresUserAction = true
+		result.FutureScheduledPaused = true
+		return c.disableFutureScheduledSync(ctx)
+	}
+	return nil
+}
+
+func (c *Coordinator) disableFutureScheduledSync(ctx context.Context) error {
+	if c.deps.Scheduler != nil {
+		return c.deps.Scheduler.Disable(ctx)
+	}
+	if c.deps.BackgroundStore != nil {
+		return c.deps.BackgroundStore.SaveBackgroundEnabled(ctx, false)
+	}
+	return nil
+}
+
+func isUnauthorizedCloudState(code int, revoked bool) bool {
+	return revoked || code == 401 || code == 403
 }
 
 func (c *Coordinator) now() time.Time {

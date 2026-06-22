@@ -135,11 +135,12 @@ func TestCoordinatorPreservesDeterministicSourceOrderAcrossRuns(t *testing.T) {
 }
 
 type recordingSource struct {
-	name     SourceName
-	recorder *sourceRunRecorder
-	status   SourceStatus
-	failure  FailureKind
-	err      error
+	name          SourceName
+	recorder      *sourceRunRecorder
+	status        SourceStatus
+	failure       FailureKind
+	sharedBlocker SharedBlocker
+	err           error
 }
 
 func (s recordingSource) Name() SourceName {
@@ -164,6 +165,7 @@ func (s recordingSource) RunSource(context.Context, SourceRunRequest) (SourceRun
 			Status:     status,
 			Diagnostic: unitSourceDiagnostic(s.failure),
 		},
+		SharedBlocker: s.sharedBlocker,
 	}, nil
 }
 
@@ -222,6 +224,18 @@ func summaryNames(summaries []SourceSummary) []SourceName {
 		names = append(names, summary.Name)
 	}
 	return names
+}
+
+func sameSourceNames(got, want []SourceName) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func assertUnitSourceStatus(t *testing.T, summaries []SourceSummary, name SourceName, want SourceStatus) {
