@@ -134,6 +134,42 @@ func TestCoordinatorPreservesDeterministicSourceOrderAcrossRuns(t *testing.T) {
 	}
 }
 
+func TestCoordinatorCancellationPreservesDurableWatermarkAndRetryWork(t *testing.T) {
+	source := newCancellationAwareSource(SourceAppleMail)
+	source.durableWatermark = "mail-cursor-020"
+	source.retry = []string{"mail-message-021", "mail-message-022"}
+	coordinator := NewCoordinator(CoordinatorDependencies{})
+	results := make(chan RunResult, 1)
+	errs := make(chan error, 1)
+
+	go func() {
+		result, err := coordinator.StartRun(context.Background(), RunRequest{
+			Trigger: TriggerManual,
+			Sources: []SourceRunner{source},
+		})
+		results <- result
+		errs <- err
+	}()
+	source.waitUntilStarted(t)
+	if _, err := coordinator.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop returned error: %v", err)
+	}
+
+	if err := <-errs; err != nil {
+		t.Fatalf("StartRun returned error after cancellation: %v", err)
+	}
+	result := <-results
+	if result.Outcome != OutcomeCanceled {
+		t.Fatalf("Outcome = %q, want canceled", result.Outcome)
+	}
+	if result.DurableWatermark != "mail-cursor-020" {
+		t.Fatalf("DurableWatermark = %q, want proven safe watermark", result.DurableWatermark)
+	}
+	if !reflect.DeepEqual(result.RetryEligibleWork, []string{"mail-message-021", "mail-message-022"}) {
+		t.Fatalf("RetryEligibleWork = %#v, want unfinished work retryable", result.RetryEligibleWork)
+	}
+}
+
 type recordingSource struct {
 	name          SourceName
 	recorder      *sourceRunRecorder

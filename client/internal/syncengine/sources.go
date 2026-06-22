@@ -25,6 +25,7 @@ type SourceRunResult struct {
 	Errors             int
 	SharedBlocker      SharedBlocker
 	RequiresUserAction bool
+	DurableWatermark   string
 	RetryEligibleWork  []string
 }
 

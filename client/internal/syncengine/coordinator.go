@@ -2,6 +2,7 @@ package syncengine
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 )
@@ -65,6 +66,9 @@ func (c *Coordinator) HandleAction(ctx context.Context, scenario Scenario) (Outc
 	if scenario.ActiveRun {
 		c.ensureActiveRun(scenario)
 	}
+	if scenario.Action == ActionStop {
+		return c.Stop(ctx)
+	}
 
 	var counters sourceCounters
 	if isSchedulerAction(scenario.Action) {
@@ -79,7 +83,7 @@ func (c *Coordinator) HandleAction(ctx context.Context, scenario Scenario) (Outc
 	result, err := c.StartRun(ctx, RunRequest{
 		Trigger:            triggerForScenario(scenario),
 		Now:                scenarioTime(scenario, c.now()),
-		Sources:            sourceRunnersForScenario(scenario.Sources, &counters),
+		Sources:            sourceRunnersForScenario(scenario, &counters),
 		SharedBlocker:      scenario.SharedBlocker,
 		CloudResponseCode:  scenario.CloudResponseCode,
 		RevokedDeviceState: scenario.RevokedDeviceState,
@@ -101,6 +105,7 @@ func (c *Coordinator) HandleAction(ctx context.Context, scenario Scenario) (Outc
 		IMessageStartedAfterMailFinished: imessageStartedAfterMailFinished(result.SourceSummaries),
 		FutureScheduledPaused:            result.FutureScheduledPaused,
 		UserActionRequired:               result.RequiresUserAction,
+		DurableWatermark:                 result.DurableWatermark,
 		RetryEligibleWork:                append([]string(nil), result.RetryEligibleWork...),
 		Status:                           result.Status,
 	}
@@ -145,8 +150,10 @@ func (c *Coordinator) StartRun(ctx context.Context, req RunRequest) (RunResult, 
 			Status:        activeStatus,
 		}, nil
 	}
-	c.run = &activeRun{status: status}
+	runCtx, cancel := context.WithCancel(ctx)
+	c.run = &activeRun{status: status, cancel: cancel}
 	c.mu.Unlock()
+	defer cancel()
 
 	result := RunResult{
 		Outcome:   OutcomeSucceeded,
@@ -174,9 +181,16 @@ func (c *Coordinator) StartRun(ctx context.Context, req RunRequest) (RunResult, 
 	}
 
 	for _, source := range c.sourcesForRun(req.Sources) {
+		if runCtx.Err() != nil {
+			result.SharedBlocker = BlockerCancellation
+			result.Outcome = OutcomeCanceled
+			result.FinishedAt = c.now()
+			return result, nil
+		}
 		c.setActiveSource(source.Name())
-		sourceResult, err := source.RunSource(ctx, SourceRunRequest{Trigger: req.Trigger})
-		if err != nil {
+		sourceResult, err := source.RunSource(runCtx, SourceRunRequest{Trigger: req.Trigger})
+		sourceCanceled := errors.Is(err, context.Canceled) || runCtx.Err() != nil
+		if err != nil && !sourceCanceled {
 			sourceResult.Summary = SourceSummary{
 				Name:       source.Name(),
 				Status:     SourceFailed,
@@ -184,10 +198,17 @@ func (c *Coordinator) StartRun(ctx context.Context, req RunRequest) (RunResult, 
 			}
 		}
 		summary := normalizeSourceSummary(source.Name(), sourceResult.Summary)
+		if sourceCanceled && summary.Status != SourceCanceled {
+			summary.Status = SourceCanceled
+			summary.Diagnostic = ""
+		}
 		result.SourceSummaries = append(result.SourceSummaries, summary)
 		accumulateSourceCounters(&result.Status, sourceResult, summary)
 		if sourceResult.RequiresUserAction {
 			result.RequiresUserAction = true
+		}
+		if sourceResult.DurableWatermark != "" {
+			result.DurableWatermark = sourceResult.DurableWatermark
 		}
 		result.RetryEligibleWork = append(result.RetryEligibleWork, sourceResult.RetryEligibleWork...)
 		if sourceResult.SharedBlocker != "" {
@@ -200,6 +221,12 @@ func (c *Coordinator) StartRun(ctx context.Context, req RunRequest) (RunResult, 
 			}
 			return result, nil
 		}
+		if sourceCanceled || summary.Status == SourceCanceled {
+			result.SharedBlocker = BlockerCancellation
+			result.Outcome = OutcomeCanceled
+			result.FinishedAt = c.now()
+			return result, nil
+		}
 	}
 
 	result.Outcome = aggregateOutcome(result.SourceSummaries)
@@ -209,8 +236,32 @@ func (c *Coordinator) StartRun(ctx context.Context, req RunRequest) (RunResult, 
 
 // Stop disables future scheduled runs and asks any active global run to cancel
 // gracefully.
-func (c *Coordinator) Stop(context.Context) (OutcomeRecord, error) {
-	return OutcomeRecord{}, ErrNotImplemented
+func (c *Coordinator) Stop(ctx context.Context) (OutcomeRecord, error) {
+	if err := c.disableFutureScheduledSync(ctx); err != nil {
+		return OutcomeRecord{}, err
+	}
+
+	c.mu.Lock()
+	active := c.run
+	var status StatusSnapshot
+	var cancel context.CancelFunc
+	if active != nil {
+		status = active.status
+		cancel = active.cancel
+	}
+	c.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+
+	return OutcomeRecord{
+		FutureScheduledPaused: true,
+		CancellationRequested: cancel != nil,
+		VisibleStatus:         VisibleCanceling,
+		OverallOutcome:        OutcomeCanceled,
+		Status:                status,
+	}, nil
 }
 
 // Status returns the latest sanitized active-run snapshot.
@@ -225,6 +276,7 @@ func (c *Coordinator) Diagnostics(context.Context) (DiagnosticsSnapshot, error) 
 
 type activeRun struct {
 	status StatusSnapshot
+	cancel context.CancelFunc
 }
 
 // RunRequest describes one requested global sync run.
@@ -247,6 +299,7 @@ type RunResult struct {
 	SharedBlocker         SharedBlocker
 	RequiresUserAction    bool
 	FutureScheduledPaused bool
+	DurableWatermark      string
 	RetryEligibleWork     []string
 	Rejected              bool
 	VisibleStatus         VisibleStatus
@@ -305,7 +358,7 @@ func (c *Coordinator) schedulerForScenario(scenario Scenario, counters *sourceCo
 			return c.StartRun(ctx, RunRequest{
 				Trigger:            req.Trigger,
 				Now:                now,
-				Sources:            sourceRunnersForScenario(scenario.Sources, counters),
+				Sources:            sourceRunnersForScenario(scenario, counters),
 				SharedBlocker:      scenario.SharedBlocker,
 				CloudResponseCode:  scenario.CloudResponseCode,
 				RevokedDeviceState: scenario.RevokedDeviceState,
@@ -382,12 +435,13 @@ func (c *Coordinator) ensureActiveRun(scenario Scenario) {
 	if startedAt.IsZero() {
 		startedAt = scenarioTime(scenario, c.now())
 	}
+	_, cancel := context.WithCancel(context.Background())
 	c.run = &activeRun{status: StatusSnapshot{
 		State:        RunStateSyncing,
 		Trigger:      trigger,
 		StartedAt:    startedAt,
 		ActiveSource: scenario.ActiveSource,
-	}}
+	}, cancel: cancel}
 }
 
 func (c *Coordinator) setActiveSource(source SourceName) {
@@ -464,7 +518,7 @@ func (c *Coordinator) now() time.Time {
 
 func isSchedulableAction(action Action) bool {
 	switch action {
-	case ActionManual, ActionRun, ActionStart, ActionStartup, ActionWake, ActionResume, ActionScheduledTick, ActionRunCompleted, ActionSchedule:
+	case ActionManual, ActionRun, ActionStart, ActionStartup, ActionWake, ActionResume, ActionScheduledTick, ActionRunCompleted, ActionSchedule, ActionStop:
 		return true
 	default:
 		return false
@@ -501,6 +555,11 @@ type scenarioSourceRunner struct {
 	counters *sourceCounters
 }
 
+type scenarioCancellationSourceRunner struct {
+	scenario Scenario
+	counters *sourceCounters
+}
+
 type scenarioBackgroundPreferenceStore struct {
 	enabled bool
 }
@@ -514,12 +573,15 @@ func (s *scenarioBackgroundPreferenceStore) SaveBackgroundEnabled(_ context.Cont
 	return nil
 }
 
-func sourceRunnersForScenario(scripts []SourceScript, counters *sourceCounters) []SourceRunner {
-	if len(scripts) == 0 {
+func sourceRunnersForScenario(scenario Scenario, counters *sourceCounters) []SourceRunner {
+	if len(scenario.Sources) == 0 {
+		if scenario.CancelAfterSafeWork {
+			return []SourceRunner{scenarioCancellationSourceRunner{scenario: scenario, counters: counters}}
+		}
 		return nil
 	}
-	runners := make([]SourceRunner, 0, len(scripts))
-	for _, script := range scripts {
+	runners := make([]SourceRunner, 0, len(scenario.Sources))
+	for _, script := range scenario.Sources {
 		runners = append(runners, scenarioSourceRunner{script: script, counters: counters})
 	}
 	return runners
@@ -555,6 +617,30 @@ func (r scenarioSourceRunner) RunSource(context.Context, SourceRunRequest) (Sour
 		},
 		Attempted: 1,
 		Errors:    errors,
+	}, nil
+}
+
+func (r scenarioCancellationSourceRunner) Name() SourceName {
+	return SourceAppleMail
+}
+
+func (r scenarioCancellationSourceRunner) RunSource(context.Context, SourceRunRequest) (SourceRunResult, error) {
+	if r.counters != nil {
+		r.counters.mailScans++
+		r.counters.uploads++
+	}
+	watermark := r.scenario.ProvenSafeWatermark
+	if watermark == "" {
+		watermark = r.scenario.SafeWatermarkBefore
+	}
+	return SourceRunResult{
+		Summary: SourceSummary{
+			Name:   SourceAppleMail,
+			Status: SourceCanceled,
+		},
+		SharedBlocker:     BlockerCancellation,
+		DurableWatermark:  watermark,
+		RetryEligibleWork: append([]string(nil), r.scenario.UnfinishedWork...),
 	}, nil
 }
 

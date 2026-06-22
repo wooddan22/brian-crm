@@ -307,6 +307,89 @@ func TestCoordinatorPreflightConfigAndTokenBlockers(t *testing.T) {
 	}
 }
 
+func TestCoordinatorStopDisablesSchedulingAndCancelsActiveContext(t *testing.T) {
+	store := &memoryBackgroundPreferenceStore{enabled: true}
+	source := newCancellationAwareSource(SourceAppleMail)
+	coordinator := NewCoordinator(CoordinatorDependencies{BackgroundStore: store})
+	results := make(chan RunResult, 1)
+	errs := make(chan error, 1)
+
+	go func() {
+		result, err := coordinator.StartRun(context.Background(), RunRequest{
+			Trigger: TriggerScheduled,
+			Sources: []SourceRunner{source},
+		})
+		results <- result
+		errs <- err
+	}()
+	source.waitUntilStarted(t)
+
+	outcome, err := coordinator.Stop(context.Background())
+	if err != nil {
+		t.Fatalf("Stop returned error: %v", err)
+	}
+
+	if store.enabled || !outcome.FutureScheduledPaused {
+		t.Fatalf("background enabled store=%v outcome=%v, want future scheduled sync disabled", store.enabled, outcome.FutureScheduledPaused)
+	}
+	if !outcome.CancellationRequested || outcome.VisibleStatus != VisibleCanceling || outcome.OverallOutcome != OutcomeCanceled {
+		t.Fatalf("outcome = %#v, want graceful canceling/canceled outcome", outcome)
+	}
+	source.waitUntilCanceled(t)
+	if err := <-errs; err != nil {
+		t.Fatalf("StartRun returned error after Stop: %v", err)
+	}
+	if result := <-results; result.Outcome != OutcomeCanceled {
+		t.Fatalf("result = %#v, want canceled run", result)
+	}
+}
+
+func TestCoordinatorCancellationKeepsRunLockUntilSourceFinishes(t *testing.T) {
+	release := make(chan struct{})
+	source := newCancellationAwareSource(SourceAppleMail)
+	source.release = release
+	second := &countingSource{name: SourceIMessage}
+	coordinator := NewCoordinator(CoordinatorDependencies{})
+	results := make(chan RunResult, 1)
+	errs := make(chan error, 1)
+
+	go func() {
+		result, err := coordinator.StartRun(context.Background(), RunRequest{
+			Trigger: TriggerScheduled,
+			Sources: []SourceRunner{source},
+		})
+		results <- result
+		errs <- err
+	}()
+	source.waitUntilStarted(t)
+	if _, err := coordinator.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop returned error: %v", err)
+	}
+	source.waitUntilCanceled(t)
+
+	collision, err := coordinator.StartRun(context.Background(), RunRequest{
+		Trigger: TriggerManual,
+		Sources: []SourceRunner{second},
+	})
+	if err != nil {
+		t.Fatalf("collision StartRun returned error: %v", err)
+	}
+	if !collision.Rejected || collision.Outcome != OutcomeAlreadyRunning {
+		t.Fatalf("collision result = %#v, want active cancellation to keep rejecting overlap", collision)
+	}
+	if second.calls() != 0 {
+		t.Fatalf("second source calls = %d, want no overlapping watermark-affecting work", second.calls())
+	}
+
+	close(release)
+	if err := <-errs; err != nil {
+		t.Fatalf("active StartRun returned error: %v", err)
+	}
+	if result := <-results; result.Outcome != OutcomeCanceled {
+		t.Fatalf("active result = %#v, want canceled", result)
+	}
+}
+
 func TestCoordinatorSourceSpecificFailuresRemainIsolated(t *testing.T) {
 	for _, failure := range []FailureKind{FailureReader, FailurePermission, FailureUpload} {
 		t.Run(string(failure), func(t *testing.T) {
@@ -407,5 +490,65 @@ func (s *countingSource) waitUntilStarted(t *testing.T) {
 	case <-started:
 	case <-time.After(time.Second):
 		t.Fatal("source did not start")
+	}
+}
+
+type cancellationAwareSource struct {
+	name             SourceName
+	durableWatermark string
+	retry            []string
+	release          <-chan struct{}
+
+	started      chan struct{}
+	canceled     chan struct{}
+	onceStarted  sync.Once
+	onceCanceled sync.Once
+}
+
+func newCancellationAwareSource(name SourceName) *cancellationAwareSource {
+	return &cancellationAwareSource{
+		name:     name,
+		started:  make(chan struct{}),
+		canceled: make(chan struct{}),
+	}
+}
+
+func (s *cancellationAwareSource) Name() SourceName {
+	return s.name
+}
+
+func (s *cancellationAwareSource) RunSource(ctx context.Context, _ SourceRunRequest) (SourceRunResult, error) {
+	s.onceStarted.Do(func() { close(s.started) })
+	<-ctx.Done()
+	s.onceCanceled.Do(func() { close(s.canceled) })
+	if s.release != nil {
+		<-s.release
+	}
+	return SourceRunResult{
+		Summary: SourceSummary{
+			Name:   s.name,
+			Status: SourceCanceled,
+		},
+		SharedBlocker:     BlockerCancellation,
+		DurableWatermark:  s.durableWatermark,
+		RetryEligibleWork: append([]string(nil), s.retry...),
+	}, nil
+}
+
+func (s *cancellationAwareSource) waitUntilStarted(t *testing.T) {
+	t.Helper()
+	select {
+	case <-s.started:
+	case <-time.After(time.Second):
+		t.Fatal("source did not start")
+	}
+}
+
+func (s *cancellationAwareSource) waitUntilCanceled(t *testing.T) {
+	t.Helper()
+	select {
+	case <-s.canceled:
+	case <-time.After(time.Second):
+		t.Fatal("source did not observe cancellation")
 	}
 }

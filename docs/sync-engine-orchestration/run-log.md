@@ -120,6 +120,30 @@
     - `go test ./client/... -count=1`: pass with approved Go test execution path for build-cache and local httptest binding access
   - acs_closed: AC-13, AC-14
   - partial: AC-21 blocker skip/stop behavior only
+- Phase 5 - Stop And Graceful Cancellation
+  - status: complete
+  - implemented:
+    - `Coordinator.Stop` disables future scheduled sync through the existing scheduler/background preference seam.
+    - Active admitted runs now own a cancelable run context, and Stop requests graceful cancellation on that context.
+    - Source runners receive the active run context and cancellation returns a canceled run outcome without starting remaining source work.
+    - Durable watermark progress reported by a source is passed through to the run/acceptance outcome, while unfinished work remains retry-eligible.
+    - Cancellation-in-progress keeps the global run lock until the active source exits, preventing overlapping watermark-affecting work.
+  - tests added:
+    - `client/internal/syncengine/coordinator_test.go`
+    - `client/internal/syncengine/source_runner_test.go`
+  - acceptance switched on:
+    - AC-15: `TestSyncEngineAC15StopCancelsGracefully`
+    - AC-16: `TestSyncEngineAC16SafeProgressSurvivesCancellation`
+    - AC-21 partial: cancellation paths only
+  - verification:
+    - `go test ./client/internal/syncengine -run 'TestCoordinator(StopDisablesSchedulingAndCancelsActiveContext|CancellationKeepsRunLockUntilSourceFinishes|CancellationPreservesDurableWatermarkAndRetryWork)' -count=1`: pass
+    - `SYNC_ENGINE_ORCHESTRATION_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestSyncEngineAC(15|16)($|[^0-9])' -count=1`: pass
+    - `go test ./client/internal/syncengine -count=1`: pass
+    - `go test ./client/internal/syncengine ./client/tests/acceptance -count=1`: pass
+    - `SYNC_ENGINE_ORCHESTRATION_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestSyncEngineAC([1-9]|1[0-6]|20|21|23)($|[^0-9])' -count=1`: pass
+    - `go test ./client/... -count=1`: pass with approved Go test execution path for build-cache and local httptest binding access
+  - acs_closed: AC-15, AC-16
+  - partial: AC-21 cancellation skip/retry/no-overlap behavior only
 
 ## Soft flags
 - type: process-deviation
@@ -132,6 +156,11 @@
   what: Added phase-local blocker/cloud fields to `RunRequest`, `RunResult`, and `ScheduleResult`.
   why: Phase 4 needed the coordinator and scheduler seams to carry shared blocker, unauthorized pause, and user-action outcomes without touching approved acceptance tests.
   check: Confirm these fields match the intended production adapter contract in the final app-shell wiring phase.
+- type: interface-fix
+  phase: Phase 5
+  what: Added `DurableWatermark` pass-through to `SourceRunResult` and `RunResult`.
+  why: AC-16 requires already-proven safe progress to remain observable after cancellation without implementing Phase 6 status/history persistence.
+  check: Confirm this is the intended production source-runner contract for watermark-safe batch commits.
 
 ## Hard ejects
 
