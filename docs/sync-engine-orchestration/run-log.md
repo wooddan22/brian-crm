@@ -73,6 +73,31 @@
     - `go test ./client/... -count=1`: pass with approved Go test execution path for build-cache and local httptest binding access
   - acs_closed: AC-1, AC-2, AC-3, AC-4, AC-5, AC-6, AC-20
   - partial: AC-21 scheduler collision skip/no-overlap behavior only
+- Phase 3 - Sequential Source Runner And Outcome Aggregation
+  - status: complete
+  - implemented:
+    - `Coordinator.StartRun` now orders admitted source runs deterministically as Apple Mail then iMessage.
+    - Sources run sequentially with no concurrent source starts.
+    - Source-specific failures are isolated to the source summary, and later sources still run.
+    - Mixed source success/failure aggregates to `OutcomePartialFailure` while preserving per-source statuses.
+    - Scenario/default source runs expose deterministic source order and Mail-before-iMessage timing to acceptance outcomes.
+  - tests added:
+    - `client/internal/syncengine/source_runner_test.go`
+  - acceptance switched on:
+    - AC-10: `TestSyncEngineAC10SequentialSourceOrder`
+    - AC-11: `TestSyncEngineAC11SourceFailureIsolation`
+    - AC-12: `TestSyncEngineAC12PartialFailureSummary`
+    - AC-23: `TestSyncEngineAC23DeterministicSourceOrder`
+    - AC-18 partial: permission failure source summaries are represented as failed; final generic redacted diagnostic text remains Phase 6
+  - verification:
+    - `go test ./client/internal/syncengine -run 'TestCoordinator(RunsSourcesInMailThenIMessageOrder|DoesNotStartSourcesConcurrently|ContinuesToIMessageAfterAppleMailFailures|AggregatesMixedSourceOutcomeAsPartialFailure|PreservesDeterministicSourceOrderAcrossRuns)' -count=1`: pass
+    - `SYNC_ENGINE_ORCHESTRATION_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestSyncEngineAC(1[0-2]|23)($|[^0-9])' -count=1`: pass
+    - `go test ./client/internal/syncengine -count=1`: pass
+    - `go test ./client/internal/syncengine ./client/tests/acceptance -count=1`: pass
+    - `SYNC_ENGINE_ORCHESTRATION_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestSyncEngineAC([1-9]|1[0-2]|20|21|23)($|[^0-9])' -count=1`: pass
+    - `go test ./client/... -count=1`: pass with approved Go test execution path for build-cache and local httptest binding access
+  - acs_closed: AC-10, AC-11, AC-12, AC-23
+  - partial: AC-18 permission failure represented as source failure summary only; final redacted diagnostic wording remains Phase 6
 
 ## Soft flags
 - type: process-deviation

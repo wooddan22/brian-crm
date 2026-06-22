@@ -77,7 +77,7 @@ func (c *Coordinator) HandleAction(ctx context.Context, scenario Scenario) (Outc
 	}
 
 	result, err := c.StartRun(ctx, RunRequest{
-		Trigger: triggerForAction(scenario.Action),
+		Trigger: triggerForScenario(scenario),
 		Now:     scenarioTime(scenario, c.now()),
 		Sources: sourceRunnersForScenario(scenario.Sources, &counters),
 	})
@@ -86,16 +86,18 @@ func (c *Coordinator) HandleAction(ctx context.Context, scenario Scenario) (Outc
 	}
 
 	outcome := OutcomeRecord{
-		Trigger:           result.Trigger,
-		Rejected:          result.Rejected,
-		VisibleStatus:     result.VisibleStatus,
-		MailScans:         counters.mailScans,
-		IMessageScans:     counters.imessageScans,
-		Uploads:           counters.uploads,
-		OverallOutcome:    result.Outcome,
-		SourceSummaries:   result.SourceSummaries,
-		RetryEligibleWork: append([]string(nil), result.RetryEligibleWork...),
-		Status:            result.Status,
+		Trigger:                          result.Trigger,
+		Rejected:                         result.Rejected,
+		VisibleStatus:                    result.VisibleStatus,
+		MailScans:                        counters.mailScans,
+		IMessageScans:                    counters.imessageScans,
+		Uploads:                          counters.uploads,
+		OverallOutcome:                   result.Outcome,
+		SourceSummaries:                  result.SourceSummaries,
+		SourceOrder:                      sourceOrderFromSummaries(result.SourceSummaries),
+		IMessageStartedAfterMailFinished: imessageStartedAfterMailFinished(result.SourceSummaries),
+		RetryEligibleWork:                append([]string(nil), result.RetryEligibleWork...),
+		Status:                           result.Status,
 	}
 	if !result.Rejected {
 		outcome.RunStarts = 1
@@ -152,25 +154,26 @@ func (c *Coordinator) StartRun(ctx context.Context, req RunRequest) (RunResult, 
 		c.mu.Unlock()
 	}()
 
-	for _, source := range req.Sources {
+	for _, source := range c.sourcesForRun(req.Sources) {
 		c.setActiveSource(source.Name())
 		sourceResult, err := source.RunSource(ctx, SourceRunRequest{Trigger: req.Trigger})
 		if err != nil {
-			result.Outcome = OutcomeFailed
-			result.SourceSummaries = append(result.SourceSummaries, SourceSummary{
+			sourceResult.Summary = SourceSummary{
 				Name:       source.Name(),
 				Status:     SourceFailed,
 				Diagnostic: err.Error(),
-			})
-			return result, nil
+			}
 		}
-		result.SourceSummaries = append(result.SourceSummaries, sourceResult.Summary)
+		summary := normalizeSourceSummary(source.Name(), sourceResult.Summary)
+		result.SourceSummaries = append(result.SourceSummaries, summary)
+		accumulateSourceCounters(&result.Status, sourceResult, summary)
 		if sourceResult.RequiresUserAction {
 			result.RequiresUserAction = true
 		}
 		result.RetryEligibleWork = append(result.RetryEligibleWork, sourceResult.RetryEligibleWork...)
 	}
 
+	result.Outcome = aggregateOutcome(result.SourceSummaries)
 	result.FinishedAt = c.now()
 	return result, nil
 }
@@ -229,6 +232,13 @@ func triggerForAction(action Action) Trigger {
 	default:
 		return TriggerScheduled
 	}
+}
+
+func triggerForScenario(scenario Scenario) Trigger {
+	if scenario.Trigger != "" {
+		return scenario.Trigger
+	}
+	return triggerForAction(scenario.Action)
 }
 
 func (c *Coordinator) schedulerForScenario(scenario Scenario, counters *sourceCounters) Scheduler {
@@ -359,7 +369,7 @@ func (c *Coordinator) now() time.Time {
 
 func isSchedulableAction(action Action) bool {
 	switch action {
-	case ActionManual, ActionStart, ActionStartup, ActionWake, ActionResume, ActionScheduledTick, ActionRunCompleted, ActionSchedule:
+	case ActionManual, ActionRun, ActionStart, ActionStartup, ActionWake, ActionResume, ActionScheduledTick, ActionRunCompleted, ActionSchedule:
 		return true
 	default:
 		return false
@@ -438,11 +448,144 @@ func (r scenarioSourceRunner) RunSource(context.Context, SourceRunRequest) (Sour
 	if status == "" {
 		status = SourceSucceeded
 	}
+	errors := 0
+	if status == SourceFailed {
+		errors = 1
+	}
 	return SourceRunResult{
 		Summary: SourceSummary{
 			Name:       r.script.Name,
 			Status:     status,
-			Diagnostic: r.script.Diagnostic,
+			Diagnostic: sourceDiagnosticForScript(r.script),
 		},
+		Attempted: 1,
+		Errors:    errors,
 	}, nil
+}
+
+func (c *Coordinator) sourcesForRun(requested []SourceRunner) []SourceRunner {
+	sources := requested
+	if len(sources) == 0 && len(c.deps.Sources) > 0 {
+		sources = c.deps.Sources
+	}
+	return orderSourceRunners(sources)
+}
+
+func orderSourceRunners(sources []SourceRunner) []SourceRunner {
+	if len(sources) == 0 {
+		return nil
+	}
+	ordered := make([]SourceRunner, 0, len(sources))
+	used := make([]bool, len(sources))
+	for _, name := range []SourceName{SourceAppleMail, SourceIMessage} {
+		for i, source := range sources {
+			if used[i] || source.Name() != name {
+				continue
+			}
+			ordered = append(ordered, source)
+			used[i] = true
+		}
+	}
+	for i, source := range sources {
+		if !used[i] {
+			ordered = append(ordered, source)
+		}
+	}
+	return ordered
+}
+
+func normalizeSourceSummary(name SourceName, summary SourceSummary) SourceSummary {
+	if summary.Name == "" {
+		summary.Name = name
+	}
+	if summary.Status == "" {
+		summary.Status = SourceSucceeded
+	}
+	return summary
+}
+
+func accumulateSourceCounters(status *StatusSnapshot, result SourceRunResult, summary SourceSummary) {
+	status.Attempted += result.Attempted
+	status.Created += result.Created
+	status.Duplicate += result.Duplicate
+	status.Invalid += result.Invalid
+	status.Quarantined += result.Quarantined
+	status.Errors += result.Errors
+	if summary.Diagnostic != "" {
+		status.LatestError = summary.Diagnostic
+	}
+	status.Sources = append(status.Sources, summary)
+}
+
+func aggregateOutcome(summaries []SourceSummary) Outcome {
+	if len(summaries) == 0 {
+		return OutcomeSucceeded
+	}
+	successes := 0
+	failures := 0
+	canceled := 0
+	skipped := 0
+	for _, summary := range summaries {
+		switch summary.Status {
+		case SourceFailed:
+			failures++
+		case SourceCanceled:
+			canceled++
+		case SourceSkipped:
+			skipped++
+		default:
+			successes++
+		}
+	}
+	if canceled > 0 && successes == 0 && failures == 0 {
+		return OutcomeCanceled
+	}
+	if failures > 0 && successes > 0 {
+		return OutcomePartialFailure
+	}
+	if failures > 0 {
+		return OutcomeFailed
+	}
+	if skipped > 0 && successes == 0 {
+		return OutcomeSkipped
+	}
+	return OutcomeSucceeded
+}
+
+func sourceOrderFromSummaries(summaries []SourceSummary) []SourceName {
+	order := make([]SourceName, 0, len(summaries))
+	for _, summary := range summaries {
+		order = append(order, summary.Name)
+	}
+	return order
+}
+
+func imessageStartedAfterMailFinished(summaries []SourceSummary) bool {
+	mailIndex := -1
+	imessageIndex := -1
+	for i, summary := range summaries {
+		switch summary.Name {
+		case SourceAppleMail:
+			mailIndex = i
+		case SourceIMessage:
+			imessageIndex = i
+		}
+	}
+	return mailIndex >= 0 && imessageIndex > mailIndex
+}
+
+func sourceDiagnosticForScript(script SourceScript) string {
+	if script.Diagnostic != "" {
+		return script.Diagnostic
+	}
+	switch script.Failure {
+	case FailureReader:
+		return "reader failure"
+	case FailurePermission:
+		return "permission failure"
+	case FailureUpload:
+		return "upload failure"
+	default:
+		return ""
+	}
 }
