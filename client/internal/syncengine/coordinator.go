@@ -3,6 +3,7 @@ package syncengine
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 )
@@ -46,14 +47,28 @@ type CoordinatorDependencies struct {
 // Coordinator owns global run admission, trigger handling, source sequencing,
 // cancellation, and status recording.
 type Coordinator struct {
-	deps CoordinatorDependencies
-	mu   sync.Mutex
-	run  *activeRun
+	deps        CoordinatorDependencies
+	statusStore StatusStore
+	sanitizer   DiagnosticSanitizer
+	mu          sync.Mutex
+	run         *activeRun
 }
 
 // NewCoordinator constructs the orchestration facade around explicit seams.
 func NewCoordinator(deps CoordinatorDependencies) *Coordinator {
-	return &Coordinator{deps: deps}
+	statusStore := deps.StatusStore
+	if statusStore == nil {
+		statusStore = &MemoryStatusStore{}
+	}
+	sanitizer := deps.DiagnosticSanitizer
+	if sanitizer == nil {
+		sanitizer = Redactor{}
+	}
+	return &Coordinator{
+		deps:        deps,
+		statusStore: statusStore,
+		sanitizer:   sanitizer,
+	}
 }
 
 // HandleAction applies one app command or lifecycle event and returns the
@@ -66,6 +81,27 @@ func (c *Coordinator) HandleAction(ctx context.Context, scenario Scenario) (Outc
 	if scenario.ActiveRun {
 		c.ensureActiveRun(scenario)
 	}
+	if scenario.Action == ActionStatus {
+		status, err := c.Status(ctx)
+		if err != nil {
+			return OutcomeRecord{}, err
+		}
+		outcome := OutcomeRecord{Status: status}
+		c.attachScenarioDiagnostics(&outcome, scenario.ErrorDetails)
+		return outcome, nil
+	}
+	if scenario.Action == ActionLoadDiagnostics {
+		if err := c.seedDiagnosticsHistory(ctx, scenario.History); err != nil {
+			return OutcomeRecord{}, err
+		}
+		diagnostics, err := c.Diagnostics(ctx)
+		if err != nil {
+			return OutcomeRecord{}, err
+		}
+		outcome := OutcomeRecord{Diagnostics: diagnostics}
+		c.attachScenarioDiagnostics(&outcome, scenario.ErrorDetails)
+		return outcome, nil
+	}
 	if scenario.Action == ActionStop {
 		return c.Stop(ctx)
 	}
@@ -77,7 +113,9 @@ func (c *Coordinator) HandleAction(ctx context.Context, scenario Scenario) (Outc
 		if err != nil {
 			return OutcomeRecord{}, err
 		}
-		return scheduleOutcomeRecord(result, counters, scenario), nil
+		outcome := scheduleOutcomeRecord(result, counters, scenario)
+		c.attachScenarioDiagnostics(&outcome, scenario.ErrorDetails)
+		return outcome, nil
 	}
 
 	result, err := c.StartRun(ctx, RunRequest{
@@ -109,6 +147,7 @@ func (c *Coordinator) HandleAction(ctx context.Context, scenario Scenario) (Outc
 		RetryEligibleWork:                append([]string(nil), result.RetryEligibleWork...),
 		Status:                           result.Status,
 	}
+	c.attachScenarioDiagnostics(&outcome, scenario.ErrorDetails)
 	if result.SharedBlocker == BlockerCancellation {
 		outcome.CancellationRequested = true
 	}
@@ -147,13 +186,17 @@ func (c *Coordinator) StartRun(ctx context.Context, req RunRequest) (RunResult, 
 			StartedAt:     activeStatus.StartedAt,
 			Rejected:      true,
 			VisibleStatus: VisibleAlreadyRunning,
-			Status:        activeStatus,
+			Status:        c.sanitizeStatus(activeStatus),
 		}, nil
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	c.run = &activeRun{status: status, cancel: cancel}
 	c.mu.Unlock()
 	defer cancel()
+	if err := c.saveStatus(ctx, status); err != nil {
+		c.clearActiveRun(startedAt, req.Trigger)
+		return RunResult{}, err
+	}
 
 	result := RunResult{
 		Outcome:   OutcomeSucceeded,
@@ -177,6 +220,9 @@ func (c *Coordinator) StartRun(ctx context.Context, req RunRequest) (RunResult, 
 		if err := c.applyBlockerSideEffects(ctx, &result); err != nil {
 			return RunResult{}, err
 		}
+		if err := c.finishRun(ctx, &result); err != nil {
+			return RunResult{}, err
+		}
 		return result, nil
 	}
 
@@ -185,9 +231,15 @@ func (c *Coordinator) StartRun(ctx context.Context, req RunRequest) (RunResult, 
 			result.SharedBlocker = BlockerCancellation
 			result.Outcome = OutcomeCanceled
 			result.FinishedAt = c.now()
+			if err := c.finishRun(ctx, &result); err != nil {
+				return RunResult{}, err
+			}
 			return result, nil
 		}
-		c.setActiveSource(source.Name())
+		result.Status.ActiveSource = source.Name()
+		if err := c.setActiveSource(ctx, result.Status); err != nil {
+			return RunResult{}, err
+		}
 		sourceResult, err := source.RunSource(runCtx, SourceRunRequest{Trigger: req.Trigger})
 		sourceCanceled := errors.Is(err, context.Canceled) || runCtx.Err() != nil
 		if err != nil && !sourceCanceled {
@@ -202,8 +254,12 @@ func (c *Coordinator) StartRun(ctx context.Context, req RunRequest) (RunResult, 
 			summary.Status = SourceCanceled
 			summary.Diagnostic = ""
 		}
+		summary = c.sanitizeSourceSummary(summary)
 		result.SourceSummaries = append(result.SourceSummaries, summary)
 		accumulateSourceCounters(&result.Status, sourceResult, summary)
+		if err := c.saveActiveStatus(ctx, result.Status); err != nil {
+			return RunResult{}, err
+		}
 		if sourceResult.RequiresUserAction {
 			result.RequiresUserAction = true
 		}
@@ -219,18 +275,27 @@ func (c *Coordinator) StartRun(ctx context.Context, req RunRequest) (RunResult, 
 			if err := c.applyBlockerSideEffects(ctx, &result); err != nil {
 				return RunResult{}, err
 			}
+			if err := c.finishRun(ctx, &result); err != nil {
+				return RunResult{}, err
+			}
 			return result, nil
 		}
 		if sourceCanceled || summary.Status == SourceCanceled {
 			result.SharedBlocker = BlockerCancellation
 			result.Outcome = OutcomeCanceled
 			result.FinishedAt = c.now()
+			if err := c.finishRun(ctx, &result); err != nil {
+				return RunResult{}, err
+			}
 			return result, nil
 		}
 	}
 
 	result.Outcome = aggregateOutcome(result.SourceSummaries)
 	result.FinishedAt = c.now()
+	if err := c.finishRun(ctx, &result); err != nil {
+		return RunResult{}, err
+	}
 	return result, nil
 }
 
@@ -260,18 +325,37 @@ func (c *Coordinator) Stop(ctx context.Context) (OutcomeRecord, error) {
 		CancellationRequested: cancel != nil,
 		VisibleStatus:         VisibleCanceling,
 		OverallOutcome:        OutcomeCanceled,
-		Status:                status,
+		Status:                c.sanitizeStatus(status),
 	}, nil
 }
 
 // Status returns the latest sanitized active-run snapshot.
-func (c *Coordinator) Status(context.Context) (StatusSnapshot, error) {
-	return StatusSnapshot{}, ErrNotImplemented
+func (c *Coordinator) Status(ctx context.Context) (StatusSnapshot, error) {
+	c.mu.Lock()
+	if c.run != nil {
+		status := c.sanitizeStatus(c.run.status)
+		c.mu.Unlock()
+		return status, nil
+	}
+	c.mu.Unlock()
+
+	diagnostics, err := c.statusStore.LoadDiagnostics(ctx, 1)
+	if err != nil {
+		return StatusSnapshot{}, err
+	}
+	return c.sanitizeStatus(diagnostics.Status), nil
 }
 
 // Diagnostics returns the latest status and bounded support history.
-func (c *Coordinator) Diagnostics(context.Context) (DiagnosticsSnapshot, error) {
-	return DiagnosticsSnapshot{}, ErrNotImplemented
+func (c *Coordinator) Diagnostics(ctx context.Context) (DiagnosticsSnapshot, error) {
+	diagnostics, err := c.statusStore.LoadDiagnostics(ctx, 50)
+	if err != nil {
+		return DiagnosticsSnapshot{}, err
+	}
+	diagnostics.Status = c.sanitizeStatus(diagnostics.Status)
+	diagnostics.Latest = c.sanitizeRunSummary(diagnostics.Latest)
+	diagnostics.Runs = c.sanitizeRunSummaries(diagnostics.Runs)
+	return diagnostics, nil
 }
 
 type activeRun struct {
@@ -441,16 +525,139 @@ func (c *Coordinator) ensureActiveRun(scenario Scenario) {
 		Trigger:      trigger,
 		StartedAt:    startedAt,
 		ActiveSource: scenario.ActiveSource,
+		LatestError:  sanitizeDiagnosticWith(c.sanitizer, strings.Join(scenario.ErrorDetails, "; ")),
+		Sources:      scenarioSourceSummaries(scenario.Sources, c.sanitizer),
 	}, cancel: cancel}
 }
 
-func (c *Coordinator) setActiveSource(source SourceName) {
+func (c *Coordinator) setActiveSource(ctx context.Context, status StatusSnapshot) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.run == nil {
+		return nil
+	}
+	c.run.status = c.sanitizeStatus(status)
+	return c.statusStore.SaveStatus(ctx, c.run.status)
+}
+
+func (c *Coordinator) saveActiveStatus(ctx context.Context, status StatusSnapshot) error {
+	c.mu.Lock()
+	if c.run != nil {
+		c.run.status = c.sanitizeStatus(status)
+		status = c.run.status
+	}
+	c.mu.Unlock()
+	return c.saveStatus(ctx, status)
+}
+
+func (c *Coordinator) saveStatus(ctx context.Context, status StatusSnapshot) error {
+	return c.statusStore.SaveStatus(ctx, c.sanitizeStatus(status))
+}
+
+func (c *Coordinator) finishRun(ctx context.Context, result *RunResult) error {
+	result.Status = c.sanitizeStatus(result.Status)
+	result.SourceSummaries = c.sanitizeSourceSummaries(result.SourceSummaries)
+	result.Status.Sources = c.sanitizeSourceSummaries(result.Status.Sources)
+	if err := c.saveStatus(ctx, result.Status); err != nil {
+		return err
+	}
+	return c.statusStore.RecordRunSummary(ctx, RunSummary{
+		ID:      runSummaryID(result.Trigger, result.StartedAt),
+		Outcome: result.Outcome,
+		Sources: cloneSourceSummaries(result.SourceSummaries),
+	})
+}
+
+func (c *Coordinator) clearActiveRun(startedAt time.Time, trigger Trigger) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.run != nil && c.run.status.StartedAt.Equal(startedAt) && c.run.status.Trigger == trigger {
+		c.run = nil
+	}
+}
+
+func (c *Coordinator) sanitizeStatus(status StatusSnapshot) StatusSnapshot {
+	return sanitizeStatusSnapshot(status, c.sanitizer)
+}
+
+func (c *Coordinator) sanitizeRunSummary(summary RunSummary) RunSummary {
+	return sanitizeRunSummary(summary, c.sanitizer)
+}
+
+func (c *Coordinator) sanitizeRunSummaries(summaries []RunSummary) []RunSummary {
+	if len(summaries) == 0 {
+		return nil
+	}
+	sanitized := make([]RunSummary, 0, len(summaries))
+	for _, summary := range summaries {
+		sanitized = append(sanitized, c.sanitizeRunSummary(summary))
+	}
+	return sanitized
+}
+
+func (c *Coordinator) sanitizeSourceSummary(summary SourceSummary) SourceSummary {
+	return sanitizeSourceSummary(summary, c.sanitizer)
+}
+
+func (c *Coordinator) sanitizeSourceSummaries(summaries []SourceSummary) []SourceSummary {
+	return sanitizeSourceSummaries(summaries, c.sanitizer)
+}
+
+func (c *Coordinator) seedDiagnosticsHistory(ctx context.Context, history []RunSummary) error {
+	for _, summary := range history {
+		if err := c.statusStore.RecordRunSummary(ctx, c.sanitizeRunSummary(summary)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Coordinator) attachScenarioDiagnostics(outcome *OutcomeRecord, details []string) {
+	c.sanitizeScenarioDiagnostics(outcome, details)
+}
+
+func (c *Coordinator) sanitizeScenarioDiagnostics(outcome *OutcomeRecord, details []string) {
+	if len(details) == 0 {
 		return
 	}
-	c.run.status.ActiveSource = source
+	sanitized := make([]string, 0, len(details))
+	for _, detail := range details {
+		if safe := sanitizeDiagnosticWith(c.sanitizer, detail); safe != "" {
+			sanitized = append(sanitized, safe)
+		}
+	}
+	outcome.Logs = append(outcome.Logs, sanitized...)
+	outcome.UIStrings = append(outcome.UIStrings, sanitized...)
+	outcome.PersistedSummaries = append(outcome.PersistedSummaries, sanitized...)
+	if outcome.Status.LatestError == "" && len(sanitized) > 0 {
+		outcome.Status.LatestError = sanitized[len(sanitized)-1]
+	}
+}
+
+func scenarioSourceSummaries(sources []SourceScript, sanitizer DiagnosticSanitizer) []SourceSummary {
+	if len(sources) == 0 {
+		return nil
+	}
+	summaries := make([]SourceSummary, 0, len(sources))
+	for _, source := range sources {
+		status := source.Status
+		if status == "" {
+			status = SourceSucceeded
+		}
+		summaries = append(summaries, sanitizeSourceSummary(SourceSummary{
+			Name:       source.Name,
+			Status:     status,
+			Diagnostic: sourceDiagnosticForScript(source),
+		}, sanitizer))
+	}
+	return summaries
+}
+
+func runSummaryID(trigger Trigger, startedAt time.Time) string {
+	if startedAt.IsZero() {
+		return string(trigger)
+	}
+	return string(trigger) + "-" + startedAt.UTC().Format("20060102T150405.000000000Z")
 }
 
 func (c *Coordinator) initialSharedBlocker(ctx context.Context, req RunRequest) (SharedBlocker, bool, error) {
@@ -518,7 +725,7 @@ func (c *Coordinator) now() time.Time {
 
 func isSchedulableAction(action Action) bool {
 	switch action {
-	case ActionManual, ActionRun, ActionStart, ActionStartup, ActionWake, ActionResume, ActionScheduledTick, ActionRunCompleted, ActionSchedule, ActionStop:
+	case ActionManual, ActionRun, ActionStart, ActionStartup, ActionWake, ActionResume, ActionScheduledTick, ActionRunCompleted, ActionSchedule, ActionStop, ActionStatus, ActionLoadDiagnostics:
 		return true
 	default:
 		return false
@@ -756,17 +963,23 @@ func imessageStartedAfterMailFinished(summaries []SourceSummary) bool {
 }
 
 func sourceDiagnosticForScript(script SourceScript) string {
-	if script.Diagnostic != "" {
-		return script.Diagnostic
-	}
 	switch script.Failure {
-	case FailureReader:
-		return "reader failure"
 	case FailurePermission:
-		return "permission failure"
+		return permissionDiagnostic(script.Name)
+	case FailureReader:
+		if script.Diagnostic != "" {
+			return script.Diagnostic
+		}
+		return "reader failure"
 	case FailureUpload:
+		if script.Diagnostic != "" {
+			return script.Diagnostic
+		}
 		return "upload failure"
 	default:
+		if script.Diagnostic != "" {
+			return script.Diagnostic
+		}
 		return ""
 	}
 }

@@ -220,6 +220,7 @@ type StatusSnapshot struct {
 
 // DiagnosticsSnapshot is the bounded support-diagnostics view.
 type DiagnosticsSnapshot struct {
+	Status StatusSnapshot
 	Latest RunSummary
 	Runs   []RunSummary
 }

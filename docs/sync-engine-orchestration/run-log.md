@@ -144,6 +144,29 @@
     - `go test ./client/... -count=1`: pass with approved Go test execution path for build-cache and local httptest binding access
   - acs_closed: AC-15, AC-16
   - partial: AC-21 cancellation skip/retry/no-overlap behavior only
+- Phase 6 - Status, Redaction, And Support History
+  - status: complete
+  - implemented:
+    - `Redactor.SanitizeDiagnostic` now removes message bodies, bearer tokens, pairing codes, raw headers, and private local paths.
+    - `MemoryStatusStore` persists the latest sanitized status plus newest-first bounded run/source support history capped at 50 runs.
+    - `Coordinator.Status` and `Coordinator.Diagnostics` expose sanitized active/latest snapshots and support history.
+    - Active run status now carries trigger, started time, active source, per-source summaries, counters, and latest sanitized error.
+    - Apple Mail and iMessage permission failures are normalized to generic Full Disk Access diagnostics without private paths.
+    - Run, status, diagnostics, logs, UI strings, source summaries, and persisted summaries are sanitized before surfacing.
+  - tests added:
+    - `client/internal/syncengine/diagnostics_test.go`
+  - acceptance switched on:
+    - AC-17: `TestSyncEngineAC17RunningStatus`
+    - AC-18: `TestSyncEngineAC18SourcePermissionDiagnostics`
+    - AC-19: `TestSyncEngineAC19PersistSupportHistory`
+    - AC-21: `TestSyncEngineAC21DataIntegrityPrefersSkipOrRetryOverOverlap`
+    - AC-22: `TestSyncEngineAC22DiagnosticRedaction`
+  - verification:
+    - `go test ./client/internal/syncengine ./client/tests/acceptance -count=1`: pass
+    - `SYNC_ENGINE_ORCHESTRATION_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestSyncEngineAC([1-9]|1[0-9]|2[0-3])($|[^0-9])' -count=1`: pass
+    - `go test ./client/... -count=1`: pass with approved Go test execution path for build-cache and local httptest binding access
+  - acs_closed: AC-17, AC-18, AC-19, AC-21, AC-22
+  - partial: none
 
 ## Soft flags
 - type: process-deviation
@@ -161,6 +184,11 @@
   what: Added `DurableWatermark` pass-through to `SourceRunResult` and `RunResult`.
   why: AC-16 requires already-proven safe progress to remain observable after cancellation without implementing Phase 6 status/history persistence.
   check: Confirm this is the intended production source-runner contract for watermark-safe batch commits.
+- type: interface-fix
+  phase: Phase 6
+  what: Added `DiagnosticsSnapshot.Status` and made `MemoryStatusStore` pointer-backed so the in-memory diagnostics contract can retain latest status and bounded history.
+  why: The scaffold requires diagnostics to load latest status plus support history, and an empty value store could not preserve restart/load behavior across coordinator instances.
+  check: Confirm the Phase 7 app-shell adapter should expose `DiagnosticsSnapshot.Status` and share a status-store instance across the coordinator lifecycle.
 
 ## Hard ejects
 
