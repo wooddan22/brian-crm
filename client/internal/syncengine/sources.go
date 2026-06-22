@@ -29,9 +29,25 @@ type SourceRunResult struct {
 	RetryEligibleWork  []string
 }
 
+// SourceRunFunc is the injectable production slot used by source adapters.
+type SourceRunFunc func(context.Context, SourceRunRequest) (SourceRunResult, error)
+
 // SourceAdapter is a scaffold adapter slot for production source implementations.
 type SourceAdapter struct {
 	Source SourceName
+	Run    SourceRunFunc
+}
+
+// NewAppleMailSourceAdapter creates the orchestrator-facing Apple Mail adapter
+// around an injected source runner.
+func NewAppleMailSourceAdapter(run SourceRunFunc) SourceAdapter {
+	return SourceAdapter{Source: SourceAppleMail, Run: run}
+}
+
+// NewIMessageSourceAdapter creates the orchestrator-facing iMessage adapter
+// around an injected source runner.
+func NewIMessageSourceAdapter(run SourceRunFunc) SourceAdapter {
+	return SourceAdapter{Source: SourceIMessage, Run: run}
 }
 
 // Name returns the source name represented by this adapter.
@@ -39,8 +55,11 @@ func (a SourceAdapter) Name() SourceName {
 	return a.Source
 }
 
-// RunSource executes one source. Scaffold behavior fails loudly until the
-// corresponding implementation phase wires Apple Mail or iMessage sync.
-func (a SourceAdapter) RunSource(context.Context, SourceRunRequest) (SourceRunResult, error) {
-	return SourceRunResult{}, ErrNotImplemented
+// RunSource executes one source through its injected production slot. A missing
+// runner fails before any local database or cloud side effects can occur.
+func (a SourceAdapter) RunSource(ctx context.Context, req SourceRunRequest) (SourceRunResult, error) {
+	if a.Run == nil {
+		return SourceRunResult{}, ErrNotImplemented
+	}
+	return a.Run(ctx, req)
 }

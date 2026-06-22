@@ -167,6 +167,24 @@
     - `go test ./client/... -count=1`: pass with approved Go test execution path for build-cache and local httptest binding access
   - acs_closed: AC-17, AC-18, AC-19, AC-21, AC-22
   - partial: none
+- Phase 7 - App Shell And Production Adapter Wiring
+  - status: complete
+  - implemented:
+    - Added explicit app-shell orchestration methods for Sync Now, orchestrated Start/Stop, startup, wake, resume, status, and diagnostics while preserving the legacy preference-only `StartBackgroundSync` and `StopBackgroundSync` contract.
+    - `App` can now use an injected `SyncCoordinator` or build a default `syncengine.Coordinator` from app settings, token state, app-state background preference, status store, and source-runner dependencies.
+    - Added Apple Mail and iMessage source adapter constructors around injected source runner functions so production wiring can opt in without tests touching real local databases or cloud calls.
+    - App-shell status and diagnostics paths expose the coordinator snapshots separately, keeping status from loading support diagnostics history.
+  - tests added:
+    - `client/internal/appshell/orchestrated_sync_test.go`
+    - `client/internal/syncengine/source_adapter_test.go`
+  - acceptance switched on:
+    - AC-1 through AC-23 integration confirmation
+  - verification:
+    - `go test ./client/internal/syncengine ./client/internal/appshell ./client/tests/acceptance -count=1`: pass
+    - `SYNC_ENGINE_ORCHESTRATION_ACCEPTANCE=1 go test ./client/tests/acceptance -run TestSyncEngine -count=1`: pass
+    - `go test ./client/... -count=1`: pass with approved Go test execution path for build-cache and local httptest binding access
+  - acs_closed: AC-1 through AC-23 integration confirmation
+  - partial: none
 
 ## Soft flags
 - type: process-deviation
