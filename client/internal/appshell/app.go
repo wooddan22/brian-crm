@@ -15,6 +15,7 @@ import (
 	"salesdeal/client/internal/appsettings"
 	"salesdeal/client/internal/appstate"
 	"salesdeal/client/internal/auth"
+	"salesdeal/client/internal/syncengine"
 )
 
 var ErrNotImplemented = errors.New("local sync app shell settings not implemented")
@@ -60,6 +61,13 @@ type ForbiddenSyncSentinel interface {
 	AssertNotCalled() error
 }
 
+// SyncCoordinator is the orchestration contract exposed by syncengine.Coordinator.
+type SyncCoordinator interface {
+	HandleAction(context.Context, syncengine.Scenario) (syncengine.OutcomeRecord, error)
+	Status(context.Context) (syncengine.StatusSnapshot, error)
+	Diagnostics(context.Context) (syncengine.DiagnosticsSnapshot, error)
+}
+
 // Dependencies are the app shell seams used by Wails bindings and acceptance
 // tests.
 type Dependencies struct {
@@ -70,6 +78,9 @@ type Dependencies struct {
 	DeviceClient     DeviceConnectionClient
 	MetadataProvider DeviceMetadataProvider
 	ForbiddenSync    ForbiddenSyncSentinel
+	SyncCoordinator  SyncCoordinator
+	SyncSources      []syncengine.SourceRunner
+	SyncStatusStore  syncengine.StatusStore
 	Clock            Clock
 	Logger           Logger
 	AppVersion       string
@@ -78,12 +89,17 @@ type Dependencies struct {
 // App is the native utility facade. Its methods are the contract Wails bindings
 // and acceptance tests depend on.
 type App struct {
-	deps Dependencies
+	deps            Dependencies
+	syncCoordinator SyncCoordinator
 }
 
 // NewApp constructs the app facade around injected stores and cloud clients.
 func NewApp(deps Dependencies) *App {
-	return &App{deps: deps}
+	app := &App{deps: deps, syncCoordinator: deps.SyncCoordinator}
+	if app.syncCoordinator == nil {
+		app.syncCoordinator = app.newSyncCoordinator()
+	}
+	return app
 }
 
 // ConnectionInputs are the facts used to derive the visible connection state.
@@ -378,6 +394,50 @@ func (a *App) StartBackgroundSync(ctx context.Context) (ViewModel, error) {
 // deleting the device token, or revoking the cloud device.
 func (a *App) StopBackgroundSync(ctx context.Context) (ViewModel, error) {
 	return a.saveBackgroundPreference(ctx, appstate.BackgroundPreferencePaused)
+}
+
+// SyncNow requests one manual global sync through the orchestration coordinator.
+func (a *App) SyncNow(ctx context.Context) (syncengine.OutcomeRecord, error) {
+	return a.handleOrchestratedSyncAction(ctx, syncengine.ActionManual)
+}
+
+// StartOrchestratedBackgroundSync enables recurring sync and requests the
+// coordinator's immediate scheduled run path.
+func (a *App) StartOrchestratedBackgroundSync(ctx context.Context) (syncengine.OutcomeRecord, error) {
+	return a.handleOrchestratedSyncAction(ctx, syncengine.ActionStart)
+}
+
+// StopOrchestratedBackgroundSync disables future scheduled sync and asks the
+// coordinator to cancel any active run gracefully.
+func (a *App) StopOrchestratedBackgroundSync(ctx context.Context) (syncengine.OutcomeRecord, error) {
+	return a.handleOrchestratedSyncAction(ctx, syncengine.ActionStop)
+}
+
+// HandleSyncStartup delegates startup catch-up evaluation to the coordinator.
+func (a *App) HandleSyncStartup(ctx context.Context) (syncengine.OutcomeRecord, error) {
+	return a.handleOrchestratedSyncAction(ctx, syncengine.ActionStartup)
+}
+
+// HandleSyncWake delegates wake catch-up evaluation to the coordinator.
+func (a *App) HandleSyncWake(ctx context.Context) (syncengine.OutcomeRecord, error) {
+	return a.handleOrchestratedSyncAction(ctx, syncengine.ActionWake)
+}
+
+// HandleSyncResume delegates resume catch-up evaluation to the coordinator.
+func (a *App) HandleSyncResume(ctx context.Context) (syncengine.OutcomeRecord, error) {
+	return a.handleOrchestratedSyncAction(ctx, syncengine.ActionResume)
+}
+
+// OrchestratedSyncStatus returns the current coordinator status snapshot
+// without loading support diagnostics history.
+func (a *App) OrchestratedSyncStatus(ctx context.Context) (syncengine.StatusSnapshot, error) {
+	return a.syncCoordinator.Status(ctx)
+}
+
+// OrchestratedSyncDiagnostics returns the coordinator's bounded support
+// diagnostics snapshot.
+func (a *App) OrchestratedSyncDiagnostics(ctx context.Context) (syncengine.DiagnosticsSnapshot, error) {
+	return a.syncCoordinator.Diagnostics(ctx)
 }
 
 // Disconnect attempts device self-revocation when reachable, deletes the local
@@ -722,8 +782,116 @@ func (a *App) saveBackgroundPreference(ctx context.Context, preference appstate.
 	return a.LoadStartupView(ctx)
 }
 
+func (a *App) handleOrchestratedSyncAction(ctx context.Context, action syncengine.Action) (syncengine.OutcomeRecord, error) {
+	return a.syncCoordinator.HandleAction(ctx, syncengine.Scenario{Action: action})
+}
+
+func (a *App) newSyncCoordinator() SyncCoordinator {
+	return syncengine.NewCoordinator(syncengine.CoordinatorDependencies{
+		Clock:           appSyncClock{clock: a.deps.Clock},
+		BackgroundStore: appSyncBackgroundStore{config: a.deps.ConfigStore, state: a.deps.StateStore},
+		ConfigState:     appSyncConfigState{config: a.deps.ConfigStore},
+		TokenState:      appSyncTokenState{tokens: a.deps.TokenStore},
+		Sources:         append([]syncengine.SourceRunner(nil), a.deps.SyncSources...),
+		StatusStore:     a.deps.SyncStatusStore,
+	})
+}
+
 func (a *App) statusID(prefix string) string {
 	return fmt.Sprintf("%s-%d", prefix, a.now().UnixNano())
+}
+
+type appSyncClock struct {
+	clock Clock
+}
+
+func (c appSyncClock) Now() time.Time {
+	if c.clock != nil {
+		return c.clock.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+type appSyncBackgroundStore struct {
+	config appsettings.Store
+	state  appstate.Store
+}
+
+func (s appSyncBackgroundStore) LoadBackgroundEnabled(ctx context.Context) (bool, error) {
+	cfg := appsettings.Config{}
+	if s.config != nil {
+		loaded, err := s.config.Load(ctx)
+		if err != nil {
+			return false, err
+		}
+		cfg = loaded
+	}
+	snapshot := appstate.Snapshot{}
+	if s.state != nil {
+		loaded, err := s.state.LoadSnapshot(ctx)
+		if err != nil {
+			return false, err
+		}
+		snapshot = loaded
+	}
+	return effectiveBackgroundPreference(cfg, snapshot) == appstate.BackgroundPreferenceEnabled, nil
+}
+
+func (s appSyncBackgroundStore) SaveBackgroundEnabled(ctx context.Context, enabled bool) error {
+	preference := appstate.BackgroundPreferencePaused
+	if enabled {
+		preference = appstate.BackgroundPreferenceEnabled
+	}
+	if s.config != nil {
+		cfg, err := s.config.Load(ctx)
+		if err != nil {
+			return err
+		}
+		cfg.BackgroundPreference = appsettings.BackgroundPreference(preference)
+		if err := s.config.Save(ctx, cfg); err != nil {
+			return err
+		}
+	}
+	if s.state != nil {
+		if err := s.state.SaveBackgroundPreference(ctx, preference); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type appSyncConfigState struct {
+	config appsettings.Store
+}
+
+func (s appSyncConfigState) HasAPIBaseURL(ctx context.Context) (bool, error) {
+	if s.config == nil {
+		return true, nil
+	}
+	cfg, err := s.config.Load(ctx)
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(cfg.APIURL) != "", nil
+}
+
+type appSyncTokenState struct {
+	tokens auth.TokenStore
+}
+
+func (s appSyncTokenState) HasDeviceToken(context.Context) (bool, error) {
+	if s.tokens == nil {
+		return true, nil
+	}
+	_, err := s.tokens.DeviceToken()
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, auth.ErrDeviceTokenNotFound):
+		return false, nil
+	default:
+		return false, err
+	}
 }
 
 func pairingError(err error, secrets SecretMaterial) error {
