@@ -1,0 +1,63 @@
+# Run Log: Full Disk Access + Error UX
+
+**Branch:** feature/full-disk-access-error-ux
+**Started:** 2026-06-25
+**Mode:** phase-orchestration
+
+## Approved envelope
+- Requirements: `docs/full-disk-access-error-ux/requirements.md` (`[x] Approved`)
+- Acceptance suite: `client/tests/acceptance/full_disk_access_error_ux_acceptance_test.go`
+- Testing strategy: `docs/full-disk-access-error-ux/testing-strategy.md` (status checkboxes still unchecked, but suite exists and scaffold approval records good red)
+- Scaffold: `docs/full-disk-access-error-ux/scaffold.md` (`[x] Approved - scaffold complete, suite at good red`)
+- Phase plan: `docs/full-disk-access-error-ux/implementation-plan.md` (`[x] Approved`)
+
+## Initial state
+- User stated the feature is ready for phase orchestration.
+- Created branch `feature/full-disk-access-error-ux` from the current scaffold branch state.
+- Confirmed good red:
+  - `FULL_DISK_ACCESS_ERROR_UX_ACCEPTANCE=1 GOCACHE=/private/tmp/brian-crm-gocache go test ./client/tests/acceptance -run FullDiskAccess -count=1`: failing only through `full disk access error UX not implemented` scaffold paths.
+- Setup note:
+  - `testing-strategy.md` has unchecked Reviewed/Approved boxes, while `scaffold.md` records the acceptance suite as approved and good red. Proceeding under the user's explicit request and the scaffold approval.
+
+## Phase results
+- Phase 1: Source Access Model And Probe Classification
+  - status: complete
+  - tests added:
+    - `client/internal/sourceaccess/probe_test.go`
+  - acceptance switched on:
+    - AC-1
+    - AC-2
+    - AC-19
+    - AC-23
+  - ACs closed:
+    - AC-1
+    - AC-2
+    - AC-19
+    - AC-23
+  - partial:
+    - AC-15
+    - AC-16
+    - AC-17
+    - AC-18
+    - AC-25
+  - verification:
+    - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/internal/sourceaccess -count=1`: pass
+    - `FULL_DISK_ACCESS_ERROR_UX_ACCEPTANCE=1 GOCACHE=/private/tmp/brian-crm-gocache go test ./client/tests/acceptance -run 'TestFullDiskAccessAC(1PerSourceAccessStates|2EvidenceBasedPermissionReporting|19MetadataOnlyAccessChecks|23ReadOnlyProbing)$' -count=1`: pass
+    - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/internal/localmail -count=1`: pass
+    - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/... -count=1`: pass with escalated loopback permission for existing `httptest` suites
+
+## Soft flags
+- type: interpretation
+  phase: 1
+  what: Used an anchored `-run` expression for Phase 1 acceptance tests because Go test regexes are unanchored.
+  why: The example `TestFullDiskAccessAC(1|2|19|23)` also selects later ACs such as AC10-18 and AC20-26, which are intentionally still scaffolded for later phases.
+  check: Future workers should use exact AC names or an anchored regex when verifying phase-scoped acceptance tests.
+- type: overfitting
+  phase: 1
+  what: Strengthened source-access adapter tests to reject compatibility success when open-trace evidence is not read-only.
+  why: The first green path could have treated unsupported read-only evidence as ready; the stronger test now pins general read-only behavior.
+  check: Future adapter work should preserve non-read-only evidence as a non-ready state and avoid broadening probe interfaces to include scan work.
+
+## Hard ejects
+
+## Stage 6 integration verification
