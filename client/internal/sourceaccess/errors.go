@@ -16,4 +16,10 @@ var (
 	// ErrTemporaryUnavailable marks a locked, busy, or otherwise transiently
 	// unavailable source.
 	ErrTemporaryUnavailable = errors.New("source temporarily unavailable")
+	// ErrSystemSettingsPaneUnavailable marks a macOS version or platform where
+	// the Full Disk Access pane cannot be opened directly.
+	ErrSystemSettingsPaneUnavailable = errors.New("full disk access settings pane unavailable")
+	// ErrSystemSettingsOpenFailed marks a failed OS attempt to open System
+	// Settings.
+	ErrSystemSettingsOpenFailed = errors.New("system settings open failed")
 )

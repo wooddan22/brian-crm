@@ -42,8 +42,21 @@ func (s Service) CheckAccess(ctx context.Context, req CheckRequest) (Outcome, er
 
 // OpenSystemSettings attempts to open Privacy & Security > Full Disk Access or
 // returns fallback instructions when direct opening is unavailable.
-func (s Service) OpenSystemSettings(context.Context) (Outcome, error) {
-	return Outcome{}, ErrNotImplemented
+func (s Service) OpenSystemSettings(ctx context.Context) (Outcome, error) {
+	if s.SettingsOpener == nil {
+		return Outcome{}, ErrNotImplemented
+	}
+	result, err := s.SettingsOpener.OpenFullDiskAccessSettings(ctx)
+	outcome := outcomeFromSettingsOpenResult(result)
+	if err != nil {
+		outcome.RecoverableErrorShown = true
+		outcome.Crashed = false
+		if !outcome.FallbackInstructionsShown {
+			outcome.FallbackInstructionsShown = true
+		}
+		return outcome, err
+	}
+	return outcome, nil
 }
 
 // RunSyncWithAccessGate refreshes stale access state before sync and admits
@@ -169,6 +182,14 @@ func recoverableSyncGateOutcome() Outcome {
 		CheckBeforeSync:       true,
 		RecoverableErrorShown: true,
 		Crashed:               false,
+	}
+}
+
+func outcomeFromSettingsOpenResult(result SettingsOpenResult) Outcome {
+	return Outcome{
+		SettingsPaneOpened:        result.OpenedPane,
+		FallbackInstructionsShown: result.FallbackInstructionsShown,
+		Crashed:                   false,
 	}
 }
 

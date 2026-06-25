@@ -105,6 +105,22 @@
     - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/internal/appshell ./client/internal/sourceaccess -count=1`: pass with escalated loopback permission for existing `httptest` suites
     - `FULL_DISK_ACCESS_ERROR_UX_ACCEPTANCE=1 GOCACHE=/private/tmp/brian-crm-gocache go test ./client/tests/acceptance -run 'TestFullDiskAccessAC(1PerSourceAccessStates|2EvidenceBasedPermissionReporting|3StartupAccessCheckDoesNotScanOrUpload|4PreSyncAccessCheckRunsOnlyReadySources|5ForegroundAndRetryRefreshVisibleStatus|8CheckAccessBeforePairingNeedsNoCloud|12PartialAccessSync|13AllSourcesBlocked|19MetadataOnlyAccessChecks|20PersistAccessDiagnostics|23ReadOnlyProbing)$' -count=1`: pass
     - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/... -count=1`: pass with escalated loopback permission for existing `httptest` suites
+- Phase 5: System Settings Recovery Boundary
+  - status: complete
+  - tests added:
+    - `client/internal/sourceaccess/settings_test.go`
+    - `client/internal/appshell/access_settings_test.go`
+  - acceptance switched on:
+    - AC-10
+  - ACs closed:
+    - AC-10
+  - partial:
+    - AC-25 (`system_settings_open_failed` path only)
+  - verification:
+    - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/internal/appshell ./client/internal/sourceaccess -count=1`: pass with escalated loopback permission for existing `httptest` suites
+    - `FULL_DISK_ACCESS_ERROR_UX_ACCEPTANCE=1 GOCACHE=/private/tmp/brian-crm-gocache go test ./client/tests/acceptance -run 'TestFullDiskAccessAC(1PerSourceAccessStates|2EvidenceBasedPermissionReporting|3StartupAccessCheckDoesNotScanOrUpload|4PreSyncAccessCheckRunsOnlyReadySources|5ForegroundAndRetryRefreshVisibleStatus|8CheckAccessBeforePairingNeedsNoCloud|10OpenSystemSettingsWithFallback|12PartialAccessSync|13AllSourcesBlocked|19MetadataOnlyAccessChecks|20PersistAccessDiagnostics|23ReadOnlyProbing)$' -count=1`: pass
+    - `FULL_DISK_ACCESS_ERROR_UX_ACCEPTANCE=1 GOCACHE=/private/tmp/brian-crm-gocache go test ./client/tests/acceptance -run 'TestFullDiskAccessAC25RecoverableFailureUX/system_settings_open_failed$' -count=1`: pass
+    - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/... -count=1`: pass with escalated loopback permission for existing `httptest` suites
 
 ## Soft flags
 - type: interpretation
@@ -127,6 +143,11 @@
   what: Added optional `SyncGateRequest.SourceOrder` and extended the app-shell source-access seam with `RunSyncWithAccessGate`.
   why: The approved Phase 4 behavior requires preserving source order and routing manual/background sync through the pre-sync gate, while the scaffold only exposed source states as a map at the gate request boundary.
   check: Future sync or presenter work should pass an explicit source order when user-configured source ordering is introduced; the current default remains Apple Mail then Messages.
+- type: interface-fix
+  phase: 5
+  what: Extended the app-shell `SourceAccessService` seam with `OpenSystemSettings`.
+  why: The approved Phase 5 app-shell command needed to delegate to the injected source-access settings opener boundary instead of returning the scaffold `ErrNotImplemented`.
+  check: Phase 6 presenter actions should reuse `App.OpenFullDiskAccessSettings` rather than adding a second System Settings opener path.
 
 ## Hard ejects
 

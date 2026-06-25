@@ -28,6 +28,13 @@ func (h ScaffoldHarness) RunScenario(ctx context.Context, scenario Scenario) (Ou
 		return runPhase3AccessLifecycleScenario(ctx, scenario)
 	case ActionBeforeManualSync, ActionBeforeScheduled, ActionRunSync:
 		return runPhase4SyncGateScenario(ctx, scenario)
+	case ActionOpenSettings:
+		return runPhase5OpenSettingsScenario(ctx, scenario)
+	case ActionHandleFailure:
+		if scenario.ForcedFailure == "system_settings_open_failed" {
+			return runPhase5OpenSettingsScenario(ctx, scenario)
+		}
+		return Outcome{}, ErrNotImplemented
 	default:
 		return Outcome{}, ErrNotImplemented
 	}
@@ -94,6 +101,14 @@ func runPhase4SyncGateScenario(ctx context.Context, scenario Scenario) (Outcome,
 		SourceStates: scenarioStatesOrDefault(scenario.SourceStates),
 		Stale:        scenario.StaleAccessState,
 	})
+}
+
+func runPhase5OpenSettingsScenario(ctx context.Context, scenario Scenario) (Outcome, error) {
+	outcome, err := Service{SettingsOpener: scenarioSettingsOpener{scenario: scenario}}.OpenSystemSettings(ctx)
+	if scenario.Action == ActionHandleFailure && scenario.ForcedFailure == "system_settings_open_failed" {
+		return outcome, nil
+	}
+	return outcome, err
 }
 
 func scenarioStatesOrDefault(states map[SourceName]AccessState) map[SourceName]AccessState {
@@ -270,4 +285,22 @@ func (c scenarioSyncChecker) CheckAccess(ctx context.Context, req CheckRequest) 
 		CheckedAt: scenario.Now,
 		Elapsed:   scenario.Elapsed,
 	}, ctx.Err()
+}
+
+type scenarioSettingsOpener struct {
+	scenario Scenario
+}
+
+func (o scenarioSettingsOpener) OpenFullDiskAccessSettings(context.Context) (SettingsOpenResult, error) {
+	if o.scenario.ForcedFailure == "system_settings_open_failed" || len(o.scenario.SystemSettingsOpenFailures) > 0 {
+		return SettingsOpenResult{FallbackInstructionsShown: true, FailureCategory: settingsFailureOpenFailed}, ErrSystemSettingsOpenFailed
+	}
+	if o.scenario.MacSupportsSettingsPane {
+		return SettingsOpenResult{OpenedPane: true, DeepLinkURL: fullDiskAccessSettingsURL}, nil
+	}
+	return SettingsOpenResult{
+		FallbackInstructionsShown: true,
+		DeepLinkURL:               fullDiskAccessSettingsURL,
+		FailureCategory:           settingsFailureUnsupportedPane,
+	}, nil
 }

@@ -62,6 +62,8 @@ type SettingsOpenResult struct {
 	OpenedPane                  bool
 	FallbackInstructionsShown   bool
 	AttemptedPermissionMutation bool
+	DeepLinkURL                 string
+	FailureCategory             string
 }
 
 // SyncGate decides which sources may run after access checks complete.

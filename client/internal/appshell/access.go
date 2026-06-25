@@ -11,6 +11,7 @@ import (
 // native app facade.
 type SourceAccessService interface {
 	CheckAccess(context.Context, sourceaccess.CheckRequest) (sourceaccess.Outcome, error)
+	OpenSystemSettings(context.Context) (sourceaccess.Outcome, error)
 	RunSyncWithAccessGate(context.Context, sourceaccess.SyncGateRequest) (sourceaccess.Outcome, error)
 }
 
@@ -41,7 +42,15 @@ func (a *App) RetryAccessCheck(ctx context.Context) (sourceaccess.Outcome, error
 // OpenFullDiskAccessSettings attempts to open the macOS Full Disk Access pane
 // and exposes fallback instructions when direct opening is unavailable.
 func (a *App) OpenFullDiskAccessSettings(ctx context.Context) (sourceaccess.Outcome, error) {
-	return sourceaccess.Outcome{}, sourceaccess.ErrNotImplemented
+	outcome, err := a.sourceAccessService().OpenSystemSettings(ctx)
+	if err != nil {
+		outcome.RecoverableErrorShown = true
+		outcome.Crashed = false
+		if !outcome.FallbackInstructionsShown {
+			outcome.FallbackInstructionsShown = true
+		}
+	}
+	return outcome, err
 }
 
 // AccessDiagnostics returns sanitized source-access support details.
@@ -99,7 +108,7 @@ func (a *App) sourceAccessService() SourceAccessService {
 	if a.deps.SourceAccess != nil {
 		return a.deps.SourceAccess
 	}
-	return sourceaccess.Service{}
+	return sourceaccess.Service{SettingsOpener: sourceaccess.NewDefaultSettingsOpener()}
 }
 
 func hasAccessDeniedState(states map[sourceaccess.SourceName]sourceaccess.AccessState) bool {
