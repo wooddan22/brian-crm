@@ -201,3 +201,18 @@
 ## Hard ejects
 
 ## Stage 6 integration verification
+- Full Full Disk Access acceptance:
+  - `FULL_DISK_ACCESS_ERROR_UX_ACCEPTANCE=1 GOCACHE=/private/tmp/brian-crm-gocache go test ./client/tests/acceptance -run FullDiskAccess -count=1`: pass
+- Core package verification:
+  - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/internal/sourceaccess ./client/internal/appui ./client/internal/appstate -count=1`: pass
+  - `gofmt -l client/internal/sourceaccess client/internal/appui client/internal/appshell client/internal/appstate client/tests/acceptance`: no output
+- Full client suite:
+  - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/... -count=1`: pass with escalated loopback permission for existing `httptest` suites
+- Non-functional acceptance slice:
+  - `FULL_DISK_ACCESS_ERROR_UX_ACCEPTANCE=1 GOCACHE=/private/tmp/brian-crm-gocache go test ./client/tests/acceptance -run 'TestFullDiskAccessAC(21CopyDiagnostics|22PrivacySafeDiagnostics|24FastUIFeedback|25RecoverableFailureUX|26Accessibility)$' -count=1`: pass
+- Exploratory negative pass:
+  - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/internal/sourceaccess -run 'Test(RedactDiagnosticsTextRemovesSensitiveCategories|ServiceDiagnosticsLoadsSnapshotSummariesAndHandlesPersistenceFailure|DefaultSyncGateAllSourcesBlocked|ServiceRunSyncWithAccessGateAllBlockedDoesNoExtractionOrUpload|ServiceRunSyncWithAccessGateReturnsRecoverableRefreshFailure|DefaultProjectorSanitizesDiagnosticsAndShowsRecoverableFallbacks)$' -count=1`: pass
+  - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/internal/appui -run 'TestPresenter(CopyAccessDiagnosticsReturnsSanitizedText|AccessRecoverableFailureIsVisible|AccessCommandsDelegateAndRenderFastFeedback)$' -count=1`: pass
+  - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/internal/appshell -run 'Test(AccessDiagnosticsFailureIsRecoverable|AccessCheckFailureReturnsRecoverableState|RunSyncWithAccessGate)' -count=1`: pass with escalated loopback permission
+- Handoff overview:
+  - `docs/full-disk-access-error-ux/handoff-overview.md`
