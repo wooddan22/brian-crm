@@ -46,8 +46,8 @@ func (s Service) RunSyncWithAccessGate(context.Context, SyncGateRequest) (Outcom
 
 // Diagnostics returns sanitized source-access diagnostics for support and copy
 // actions.
-func (s Service) Diagnostics(context.Context) (Outcome, error) {
-	return Outcome{}, ErrNotImplemented
+func (s Service) Diagnostics(ctx context.Context) (Outcome, error) {
+	return s.diagnostics(ctx, DiagnosticIdentity{})
 }
 
 // Render projects the latest source-access state into UI copy and actions.

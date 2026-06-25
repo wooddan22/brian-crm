@@ -46,6 +46,23 @@
     - `FULL_DISK_ACCESS_ERROR_UX_ACCEPTANCE=1 GOCACHE=/private/tmp/brian-crm-gocache go test ./client/tests/acceptance -run 'TestFullDiskAccessAC(1PerSourceAccessStates|2EvidenceBasedPermissionReporting|19MetadataOnlyAccessChecks|23ReadOnlyProbing)$' -count=1`: pass
     - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/internal/localmail -count=1`: pass
     - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/... -count=1`: pass with escalated loopback permission for existing `httptest` suites
+- Phase 2: Access State Persistence And Sanitized Diagnostics
+  - status: complete
+  - tests added:
+    - `client/internal/appstate/source_access_store_test.go`
+    - `client/internal/sourceaccess/diagnostics_test.go`
+  - acceptance switched on:
+    - AC-20
+  - ACs closed:
+    - AC-20
+  - partial:
+    - AC-21
+    - AC-22
+    - AC-25
+  - verification:
+    - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/internal/sourceaccess ./client/internal/appstate -count=1`: pass
+    - `FULL_DISK_ACCESS_ERROR_UX_ACCEPTANCE=1 GOCACHE=/private/tmp/brian-crm-gocache go test ./client/tests/acceptance -run 'TestFullDiskAccessAC(1PerSourceAccessStates|2EvidenceBasedPermissionReporting|19MetadataOnlyAccessChecks|20PersistAccessDiagnostics|23ReadOnlyProbing)$' -count=1`: pass
+    - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/... -count=1`: pass with escalated loopback permission for existing `httptest` suites
 
 ## Soft flags
 - type: interpretation

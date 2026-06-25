@@ -1,6 +1,9 @@
 package sourceaccess
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // NewAcceptanceHarness returns the current full-disk-access acceptance harness.
 func NewAcceptanceHarness() Runner {
@@ -19,6 +22,8 @@ func (h ScaffoldHarness) RunScenario(ctx context.Context, scenario Scenario) (Ou
 	switch scenario.Action {
 	case ActionAccessCheck:
 		return runPhase1AccessCheckScenario(ctx, scenario)
+	case ActionDiagnostics:
+		return runPhase2DiagnosticsScenario(ctx, scenario)
 	default:
 		return Outcome{}, ErrNotImplemented
 	}
@@ -37,6 +42,117 @@ func runPhase1AccessCheckScenario(ctx context.Context, scenario Scenario) (Outco
 		ExtractionWork: 0,
 		UploadWork:     0,
 	}, nil
+}
+
+func runPhase2DiagnosticsScenario(ctx context.Context, scenario Scenario) (Outcome, error) {
+	now := scenario.Now
+	if now.IsZero() {
+		now = time.Date(2026, 6, 25, 12, 0, 0, 0, time.UTC)
+	}
+	store := newScenarioAccessStore()
+	existingSummaries := scenario.ExistingSummaries
+	if existingSummaries <= 0 {
+		existingSummaries = 1
+	}
+	for i := 0; i < existingSummaries; i++ {
+		checkedAt := now.Add(-time.Duration(existingSummaries-i) * time.Minute)
+		if err := store.SaveAccessResult(ctx, CheckResult{
+			States:    scenarioStatesOrDefault(scenario.SourceStates),
+			Probes:    scenarioProbesForStates(scenario.SourceStates),
+			CheckedAt: checkedAt,
+		}); err != nil {
+			return Outcome{}, err
+		}
+	}
+	return Service{Store: store}.Diagnostics(ctx)
+}
+
+func scenarioStatesOrDefault(states map[SourceName]AccessState) map[SourceName]AccessState {
+	if len(states) > 0 {
+		out := make(map[SourceName]AccessState, len(states))
+		for source, state := range states {
+			out[source] = state
+		}
+		return out
+	}
+	return map[SourceName]AccessState{
+		SourceAppleMail: StateReady,
+		SourceMessages:  StateReady,
+	}
+}
+
+func scenarioProbesForStates(states map[SourceName]AccessState) map[SourceName]ProbeResult {
+	effective := scenarioStatesOrDefault(states)
+	probes := make(map[SourceName]ProbeResult, len(effective))
+	for source, state := range effective {
+		probe := ProbeResult{State: state, ExpectedPathCategory: defaultExpectedPathCategory(source)}
+		applyStateEvidence(&probe)
+		probes[source] = probe
+	}
+	return probes
+}
+
+func defaultExpectedPathCategory(source SourceName) string {
+	switch source {
+	case SourceAppleMail:
+		return "apple_mail_store"
+	case SourceMessages:
+		return "messages_database"
+	default:
+		return "unknown"
+	}
+}
+
+type scenarioAccessStore struct {
+	latest      map[SourceName]AccessState
+	lastSuccess map[SourceName]time.Time
+	summaries   []Summary
+}
+
+func newScenarioAccessStore() *scenarioAccessStore {
+	return &scenarioAccessStore{
+		latest:      make(map[SourceName]AccessState),
+		lastSuccess: make(map[SourceName]time.Time),
+	}
+}
+
+func (s *scenarioAccessStore) SaveAccessResult(_ context.Context, result CheckResult) error {
+	for source, state := range result.States {
+		probe := result.Probes[source]
+		s.latest[source] = state
+		if state == StateReady {
+			s.lastSuccess[source] = result.CheckedAt
+		}
+		s.summaries = append([]Summary{{
+			Source:               source,
+			State:                state,
+			CheckedAt:            result.CheckedAt,
+			FailureCategory:      probe.FailureCategory,
+			ExpectedPathCategory: probe.ExpectedPathCategory,
+		}}, s.summaries...)
+	}
+	if len(s.summaries) > 50 {
+		s.summaries = s.summaries[:50]
+	}
+	return nil
+}
+
+func (s *scenarioAccessStore) LoadAccessSnapshot(context.Context) (Snapshot, error) {
+	return Snapshot{
+		LatestStates:        cloneStates(s.latest),
+		LastSuccessfulCheck: cloneTimes(s.lastSuccess),
+		Summaries:           append([]Summary(nil), s.summaries...),
+	}, nil
+}
+
+func (s *scenarioAccessStore) LoadAccessSummaries(_ context.Context, limit int) ([]Summary, error) {
+	if limit <= 0 || limit > 50 {
+		limit = 50
+	}
+	if len(s.summaries) < limit {
+		limit = len(s.summaries)
+	}
+	return append([]Summary(nil), s.summaries[:limit]...), nil
 }
 
 func phase1CheckResult(ctx context.Context, scenario Scenario) (CheckResult, error) {

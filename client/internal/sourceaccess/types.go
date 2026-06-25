@@ -90,10 +90,11 @@ type Scenario struct {
 
 // Summary is the durable, sanitized record for one access check outcome.
 type Summary struct {
-	Source          SourceName
-	State           AccessState
-	CheckedAt       time.Time
-	FailureCategory string
+	Source               SourceName
+	State                AccessState
+	CheckedAt            time.Time
+	FailureCategory      string
+	ExpectedPathCategory string
 }
 
 // Outcome is the acceptance-facing projection of all observable feature
