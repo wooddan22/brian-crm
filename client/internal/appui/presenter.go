@@ -23,7 +23,8 @@ type ShellApp interface {
 // expose CRM dashboard, deal, customer, conversation, username/password, or
 // Cognito login surfaces.
 type Presenter struct {
-	App ShellApp
+	App       ShellApp
+	AccessApp AccessShellApp
 }
 
 // ShellViewModel is the native UI contract for the utility shell.

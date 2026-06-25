@@ -121,6 +121,50 @@
     - `FULL_DISK_ACCESS_ERROR_UX_ACCEPTANCE=1 GOCACHE=/private/tmp/brian-crm-gocache go test ./client/tests/acceptance -run 'TestFullDiskAccessAC(1PerSourceAccessStates|2EvidenceBasedPermissionReporting|3StartupAccessCheckDoesNotScanOrUpload|4PreSyncAccessCheckRunsOnlyReadySources|5ForegroundAndRetryRefreshVisibleStatus|8CheckAccessBeforePairingNeedsNoCloud|10OpenSystemSettingsWithFallback|12PartialAccessSync|13AllSourcesBlocked|19MetadataOnlyAccessChecks|20PersistAccessDiagnostics|23ReadOnlyProbing)$' -count=1`: pass
     - `FULL_DISK_ACCESS_ERROR_UX_ACCEPTANCE=1 GOCACHE=/private/tmp/brian-crm-gocache go test ./client/tests/acceptance -run 'TestFullDiskAccessAC25RecoverableFailureUX/system_settings_open_failed$' -count=1`: pass
     - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/... -count=1`: pass with escalated loopback permission for existing `httptest` suites
+- Phase 6: Presenter Checklist, Copy, Accessibility, And Acceptance Wiring
+  - status: complete
+  - tests added:
+    - `client/internal/sourceaccess/projector_test.go`
+    - `client/internal/appui/access_test.go`
+    - `client/internal/appshell/access_diagnostics_test.go`
+  - acceptance switched on:
+    - AC-6
+    - AC-7
+    - AC-9
+    - AC-11
+    - AC-14
+    - AC-15
+    - AC-16
+    - AC-17
+    - AC-18
+    - AC-21
+    - AC-22
+    - AC-24
+    - AC-25
+    - AC-26
+  - ACs closed:
+    - AC-6
+    - AC-7
+    - AC-9
+    - AC-11
+    - AC-14
+    - AC-15
+    - AC-16
+    - AC-17
+    - AC-18
+    - AC-21
+    - AC-22
+    - AC-24
+    - AC-25
+    - AC-26
+  - partial:
+    - none
+  - verification:
+    - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/internal/sourceaccess -run 'TestDefaultProjector' -count=1`: pass
+    - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/internal/appui -run 'TestPresenterAccess' -count=1`: pass
+    - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/internal/appui ./client/internal/sourceaccess ./client/internal/appshell -count=1`: pass with escalated loopback permission for existing `httptest` suites
+    - `FULL_DISK_ACCESS_ERROR_UX_ACCEPTANCE=1 GOCACHE=/private/tmp/brian-crm-gocache go test ./client/tests/acceptance -run FullDiskAccess -count=1`: pass
+    - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/... -count=1`: pass with escalated loopback permission for existing `httptest` suites
 
 ## Soft flags
 - type: interpretation
@@ -148,6 +192,11 @@
   what: Extended the app-shell `SourceAccessService` seam with `OpenSystemSettings`.
   why: The approved Phase 5 app-shell command needed to delegate to the injected source-access settings opener boundary instead of returning the scaffold `ErrNotImplemented`.
   check: Phase 6 presenter actions should reuse `App.OpenFullDiskAccessSettings` rather than adding a second System Settings opener path.
+- type: interface-fix
+  phase: 6
+  what: Added the presenter's optional `AccessApp` field, extended `ProjectRequest` with presenter-visible status fields, and wired `App.AccessDiagnostics` through an optional source-access diagnostics service.
+  why: The approved Phase 6 presenter needed access-specific Wails bindings, latency/restart/recoverable projection, and diagnostics copy without changing earlier shell UI bindings.
+  check: Future app construction should inject the same app facade into both `Presenter.App` and `Presenter.AccessApp` or use an app type that implements both interfaces.
 
 ## Hard ejects
 

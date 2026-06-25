@@ -97,10 +97,16 @@ type Projector interface {
 
 // ProjectRequest contains the state needed to render source-access UX.
 type ProjectRequest struct {
-	Configured   bool
-	Paired       bool
-	FirstSync    bool
-	States       map[SourceName]AccessState
-	Diagnostics  string
-	SettingsOpen SettingsOpenResult
+	Configured                bool
+	Paired                    bool
+	FirstSync                 bool
+	States                    map[SourceName]AccessState
+	Diagnostics               string
+	SettingsOpen              SettingsOpenResult
+	Recoverable               bool
+	RestartGuidance           bool
+	VisibleStatusUpdatedAt    time.Time
+	VisibleUpdateLatency      time.Duration
+	LastSuccessfulAccessCheck map[SourceName]time.Time
+	PersistedLatestStates     map[SourceName]AccessState
 }

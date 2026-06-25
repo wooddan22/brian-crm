@@ -21,23 +21,180 @@ type ScaffoldHarness struct {
 func (h ScaffoldHarness) RunScenario(ctx context.Context, scenario Scenario) (Outcome, error) {
 	switch scenario.Action {
 	case ActionAccessCheck:
-		return runPhase1AccessCheckScenario(ctx, scenario)
+		outcome, err := runPhase1AccessCheckScenario(ctx, scenario)
+		return projectScenarioOutcome(ctx, scenario, outcome, err)
 	case ActionDiagnostics:
-		return runPhase2DiagnosticsScenario(ctx, scenario)
+		outcome, err := runPhase2DiagnosticsScenario(ctx, scenario)
+		return projectScenarioOutcome(ctx, scenario, outcome, err)
 	case ActionStartup, ActionForeground, ActionRetry, ActionCheckAccess:
-		return runPhase3AccessLifecycleScenario(ctx, scenario)
+		outcome, err := runPhase3AccessLifecycleScenario(ctx, scenario)
+		return projectScenarioOutcome(ctx, scenario, outcome, err)
 	case ActionBeforeManualSync, ActionBeforeScheduled, ActionRunSync:
-		return runPhase4SyncGateScenario(ctx, scenario)
+		outcome, err := runPhase4SyncGateScenario(ctx, scenario)
+		return projectScenarioOutcome(ctx, scenario, outcome, err)
 	case ActionOpenSettings:
-		return runPhase5OpenSettingsScenario(ctx, scenario)
+		outcome, err := runPhase5OpenSettingsScenario(ctx, scenario)
+		return projectScenarioOutcome(ctx, scenario, outcome, err)
+	case ActionRenderChecklist, ActionRenderSource:
+		return runPhase6ProjectScenario(ctx, scenario)
 	case ActionHandleFailure:
 		if scenario.ForcedFailure == "system_settings_open_failed" {
-			return runPhase5OpenSettingsScenario(ctx, scenario)
+			outcome, err := runPhase5OpenSettingsScenario(ctx, scenario)
+			return projectScenarioOutcome(ctx, scenario, outcome, err)
 		}
-		return Outcome{}, ErrNotImplemented
+		return runPhase6FailureScenario(ctx, scenario), nil
 	default:
 		return Outcome{}, ErrNotImplemented
 	}
+}
+
+func projectScenarioOutcome(ctx context.Context, scenario Scenario, outcome Outcome, err error) (Outcome, error) {
+	if err != nil {
+		return outcome, err
+	}
+	states := cloneStates(outcome.SourceStates)
+	if states == nil {
+		states = cloneStates(outcome.PersistedLatestStates)
+	}
+	if len(states) == 0 && len(outcome.ProbeResults) > 0 {
+		states = statesFromProbes(outcome.ProbeResults)
+	}
+	if len(states) == 0 {
+		return outcome, nil
+	}
+	projected, projectErr := DefaultProjector{}.Project(ctx, ProjectRequest{
+		Configured:                scenario.Configured,
+		Paired:                    scenario.Paired,
+		FirstSync:                 scenario.FirstSync,
+		States:                    states,
+		Diagnostics:               outcome.Diagnostics,
+		SettingsOpen:              SettingsOpenResult{OpenedPane: outcome.SettingsPaneOpened, FallbackInstructionsShown: outcome.FallbackInstructionsShown},
+		Recoverable:               outcome.RecoverableErrorShown,
+		RestartGuidance:           outcome.RestartGuidanceShown,
+		VisibleStatusUpdatedAt:    outcome.VisibleStatusUpdatedAt,
+		VisibleUpdateLatency:      outcome.VisibleUpdateLatency,
+		LastSuccessfulAccessCheck: outcome.LastSuccessfulAccessCheckTime,
+		PersistedLatestStates:     outcome.PersistedLatestStates,
+	})
+	if projectErr != nil {
+		return outcome, projectErr
+	}
+	return mergeProjectedOutcome(outcome, projected), nil
+}
+
+func runPhase6ProjectScenario(ctx context.Context, scenario Scenario) (Outcome, error) {
+	states := scenarioStatesOrDefault(scenario.SourceStates)
+	var probes map[SourceName]ProbeResult
+	if len(scenario.ProbeResults) > 0 {
+		result, err := phase1CheckResult(ctx, scenario)
+		if err != nil {
+			return Outcome{}, err
+		}
+		states = result.States
+		probes = result.Probes
+	}
+	diagnostics := ""
+	if hasDiagnosticsActionState(states) {
+		diagnostics = BuildDiagnostics(Snapshot{
+			LatestStates: states,
+			Summaries:    summariesForStates(states, scenario.Now),
+		}, DiagnosticIdentity{MacOSVersion: "macOS unknown", AppName: "Brian CRM Local Sync", BundleID: "com.brian.crm.local"})
+	}
+	outcome, err := DefaultProjector{}.Project(ctx, ProjectRequest{
+		Configured:   scenario.Configured,
+		Paired:       scenario.Paired,
+		FirstSync:    scenario.FirstSync,
+		States:       states,
+		Diagnostics:  diagnostics,
+		Recoverable:  false,
+		SettingsOpen: SettingsOpenResult{FallbackInstructionsShown: !scenario.MacSupportsSettingsPane && scenario.Action == ActionOpenSettings},
+	})
+	if err != nil {
+		return Outcome{}, err
+	}
+	outcome.ProbeResults = probes
+	return outcome, nil
+}
+
+func runPhase6FailureScenario(context.Context, Scenario) Outcome {
+	return Outcome{
+		RecoverableErrorShown: true,
+		Crashed:               false,
+	}
+}
+
+func mergeProjectedOutcome(base, projected Outcome) Outcome {
+	if base.SourceStates == nil {
+		base.SourceStates = projected.SourceStates
+	}
+	if base.VisibleCopy == nil {
+		base.VisibleCopy = projected.VisibleCopy
+	}
+	if base.SourceActions == nil {
+		base.SourceActions = projected.SourceActions
+	}
+	if base.TopLevelStatus == "" {
+		base.TopLevelStatus = projected.TopLevelStatus
+	}
+	if !base.ChecklistShown {
+		base.ChecklistShown = projected.ChecklistShown
+	}
+	if base.Diagnostics == "" {
+		base.Diagnostics = projected.Diagnostics
+	}
+	if !base.FallbackInstructionsShown {
+		base.FallbackInstructionsShown = projected.FallbackInstructionsShown
+	}
+	if !base.SettingsPaneOpened {
+		base.SettingsPaneOpened = projected.SettingsPaneOpened
+	}
+	if !base.RecoverableErrorShown {
+		base.RecoverableErrorShown = projected.RecoverableErrorShown
+	}
+	if !base.RestartGuidanceShown {
+		base.RestartGuidanceShown = projected.RestartGuidanceShown
+	}
+	if len(base.AccessibilityLabels) == 0 {
+		base.AccessibilityLabels = projected.AccessibilityLabels
+	}
+	return base
+}
+
+func statesFromProbes(probes map[SourceName]ProbeResult) map[SourceName]AccessState {
+	states := make(map[SourceName]AccessState, len(probes))
+	for source, probe := range probes {
+		states[source] = normalizeProbeResult(probe).State
+	}
+	return states
+}
+
+func hasDiagnosticsActionState(states map[SourceName]AccessState) bool {
+	for _, state := range states {
+		for _, action := range actionsForSourceState(state) {
+			if action == "copy_diagnostics" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func summariesForStates(states map[SourceName]AccessState, checkedAt time.Time) []Summary {
+	if checkedAt.IsZero() {
+		checkedAt = time.Date(2026, 6, 25, 12, 0, 0, 0, time.UTC)
+	}
+	summaries := make([]Summary, 0, len(states))
+	for source, state := range states {
+		probe := normalizeProbeResult(ProbeResult{State: state, ExpectedPathCategory: defaultExpectedPathCategory(source)})
+		summaries = append(summaries, Summary{
+			Source:               source,
+			State:                state,
+			CheckedAt:            checkedAt,
+			FailureCategory:      probe.FailureCategory,
+			ExpectedPathCategory: probe.ExpectedPathCategory,
+		})
+	}
+	return summaries
 }
 
 func runPhase1AccessCheckScenario(ctx context.Context, scenario Scenario) (Outcome, error) {

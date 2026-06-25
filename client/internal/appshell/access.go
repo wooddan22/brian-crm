@@ -15,6 +15,10 @@ type SourceAccessService interface {
 	RunSyncWithAccessGate(context.Context, sourceaccess.SyncGateRequest) (sourceaccess.Outcome, error)
 }
 
+type sourceAccessDiagnosticsService interface {
+	Diagnostics(context.Context) (sourceaccess.Outcome, error)
+}
+
 // CheckAccess performs a local source access refresh without requiring cloud
 // pairing or network configuration.
 func (a *App) CheckAccess(ctx context.Context) (sourceaccess.Outcome, error) {
@@ -55,7 +59,16 @@ func (a *App) OpenFullDiskAccessSettings(ctx context.Context) (sourceaccess.Outc
 
 // AccessDiagnostics returns sanitized source-access support details.
 func (a *App) AccessDiagnostics(ctx context.Context) (sourceaccess.Outcome, error) {
-	return sourceaccess.Outcome{}, sourceaccess.ErrNotImplemented
+	diagnosticsService, ok := a.sourceAccessService().(sourceAccessDiagnosticsService)
+	if !ok {
+		return sourceaccess.Outcome{RecoverableErrorShown: true, Crashed: false}, sourceaccess.ErrNotImplemented
+	}
+	outcome, err := diagnosticsService.Diagnostics(ctx)
+	if err != nil {
+		outcome.RecoverableErrorShown = true
+		outcome.Crashed = false
+	}
+	return outcome, err
 }
 
 // RunSyncWithAccessGate performs the access preflight used before manual or

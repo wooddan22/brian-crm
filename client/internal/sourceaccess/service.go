@@ -136,8 +136,21 @@ func (s Service) Diagnostics(ctx context.Context) (Outcome, error) {
 }
 
 // Render projects the latest source-access state into UI copy and actions.
-func (s Service) Render(context.Context, ProjectRequest) (Outcome, error) {
-	return Outcome{}, ErrNotImplemented
+func (s Service) Render(ctx context.Context, req ProjectRequest) (Outcome, error) {
+	if req.States == nil && s.Store != nil {
+		snapshot, err := s.Store.LoadAccessSnapshot(ctx)
+		if err != nil {
+			return Outcome{RecoverableErrorShown: true, Crashed: false}, err
+		}
+		req.States = cloneStates(snapshot.LatestStates)
+		req.LastSuccessfulAccessCheck = cloneTimes(snapshot.LastSuccessfulCheck)
+		req.PersistedLatestStates = cloneStates(snapshot.LatestStates)
+	}
+	projector := s.Projector
+	if projector == nil {
+		projector = DefaultProjector{}
+	}
+	return projector.Project(ctx, req)
 }
 
 func outcomeFromCheckResult(req CheckRequest, result CheckResult) Outcome {
