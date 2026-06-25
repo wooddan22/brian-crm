@@ -63,6 +63,27 @@
     - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/internal/sourceaccess ./client/internal/appstate -count=1`: pass
     - `FULL_DISK_ACCESS_ERROR_UX_ACCEPTANCE=1 GOCACHE=/private/tmp/brian-crm-gocache go test ./client/tests/acceptance -run 'TestFullDiskAccessAC(1PerSourceAccessStates|2EvidenceBasedPermissionReporting|19MetadataOnlyAccessChecks|20PersistAccessDiagnostics|23ReadOnlyProbing)$' -count=1`: pass
     - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/... -count=1`: pass with escalated loopback permission for existing `httptest` suites
+- Phase 3: App Shell Access Check Lifecycle
+  - status: complete
+  - tests added:
+    - `client/internal/appshell/access_test.go`
+  - acceptance switched on:
+    - AC-3
+    - AC-5
+    - AC-8
+  - ACs closed:
+    - AC-3
+    - AC-5
+    - AC-8
+  - partial:
+    - AC-6
+    - AC-24
+    - AC-25
+  - verification:
+    - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/internal/appshell -run 'TestAccess(StartupRunsLocalRefreshWithoutMessageWork|CheckLatencyUsesAppObservedClock|CheckFailureReturnsRecoverableState)|TestCheckAccessBeforePairingUsesNoCloudDependency|TestForegroundAndRetryRefreshProjectFinishedVisibleState|TestRetryFailedPermissionDeniedSetsRestartGuidance' -count=1`: pass
+    - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/internal/appshell ./client/internal/sourceaccess -count=1`: pass with escalated loopback permission for existing `httptest` suites
+    - `FULL_DISK_ACCESS_ERROR_UX_ACCEPTANCE=1 GOCACHE=/private/tmp/brian-crm-gocache go test ./client/tests/acceptance -run 'TestFullDiskAccessAC(1PerSourceAccessStates|2EvidenceBasedPermissionReporting|3StartupAccessCheckDoesNotScanOrUpload|5ForegroundAndRetryRefreshVisibleStatus|8CheckAccessBeforePairingNeedsNoCloud|19MetadataOnlyAccessChecks|20PersistAccessDiagnostics|23ReadOnlyProbing)$' -count=1`: pass
+    - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/... -count=1`: pass with escalated loopback permission for existing `httptest` suites
 
 ## Soft flags
 - type: interpretation
@@ -75,6 +96,11 @@
   what: Strengthened source-access adapter tests to reject compatibility success when open-trace evidence is not read-only.
   why: The first green path could have treated unsupported read-only evidence as ready; the stronger test now pins general read-only behavior.
   check: Future adapter work should preserve non-read-only evidence as a non-ready state and avoid broadening probe interfaces to include scan work.
+- type: interface-fix
+  phase: 3
+  what: Added `appshell.Dependencies.SourceAccess` behind a narrow `SourceAccessService` interface.
+  why: The approved app-shell facade needed an injectable source-access lifecycle seam, and this keeps Phase 3 wiring local to the app boundary.
+  check: Future phases should reuse the seam for presenter commands instead of adding parallel source-access entry points.
 
 ## Hard ejects
 

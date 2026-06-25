@@ -18,18 +18,26 @@ func (s Service) CheckAccess(ctx context.Context, req CheckRequest) (Outcome, er
 	if s.Checker == nil {
 		return Outcome{}, ErrNotImplemented
 	}
+	if req.PreviousStates == nil && s.Store != nil {
+		snapshot, err := s.Store.LoadAccessSnapshot(ctx)
+		if err != nil {
+			return recoverableAccessCheckOutcome(req), err
+		}
+		req.PreviousStates = cloneStates(snapshot.LatestStates)
+	}
 	result, err := s.Checker.CheckAccess(ctx, req)
 	if err != nil {
-		return Outcome{}, err
+		return recoverableAccessCheckOutcome(req), err
 	}
-	return Outcome{
-		SourceStates:   result.States,
-		ProbeResults:   result.Probes,
-		CheckStarted:   true,
-		CheckFinished:  true,
-		ExtractionWork: 0,
-		UploadWork:     0,
-	}, nil
+	if s.Store != nil {
+		if err := s.Store.SaveAccessResult(ctx, result); err != nil {
+			outcome := outcomeFromCheckResult(req, result)
+			outcome.RecoverableErrorShown = true
+			outcome.Crashed = false
+			return outcome, err
+		}
+	}
+	return outcomeFromCheckResult(req, result), nil
 }
 
 // OpenSystemSettings attempts to open Privacy & Security > Full Disk Access or
@@ -53,4 +61,59 @@ func (s Service) Diagnostics(ctx context.Context) (Outcome, error) {
 // Render projects the latest source-access state into UI copy and actions.
 func (s Service) Render(context.Context, ProjectRequest) (Outcome, error) {
 	return Outcome{}, ErrNotImplemented
+}
+
+func outcomeFromCheckResult(req CheckRequest, result CheckResult) Outcome {
+	updatedAt := result.CheckedAt
+	if updatedAt.IsZero() {
+		updatedAt = req.Now
+	}
+	outcome := Outcome{
+		SourceStates:           cloneStates(result.States),
+		ProbeResults:           cloneProbes(result.Probes),
+		CheckStarted:           true,
+		CheckFinished:          true,
+		CheckBeforePairing:     req.Reason == ActionCheckAccess,
+		ExtractionWork:         0,
+		UploadWork:             0,
+		VisibleStatusUpdatedAt: updatedAt,
+		VisibleUpdateLatency:   result.Elapsed,
+		RecoverableErrorShown:  result.Recoverable,
+		Crashed:                false,
+	}
+	if req.Reason == ActionRetry && anyNeedsFullDiskAccess(result.States) {
+		outcome.RestartGuidanceShown = true
+	}
+	return outcome
+}
+
+func recoverableAccessCheckOutcome(req CheckRequest) Outcome {
+	return Outcome{
+		CheckStarted:           true,
+		CheckFinished:          true,
+		CheckBeforePairing:     req.Reason == ActionCheckAccess,
+		RecoverableErrorShown:  true,
+		Crashed:                false,
+		VisibleStatusUpdatedAt: req.Now,
+	}
+}
+
+func anyNeedsFullDiskAccess(states map[SourceName]AccessState) bool {
+	for _, state := range states {
+		if state == StateNeedsFullDiskAccess {
+			return true
+		}
+	}
+	return false
+}
+
+func cloneProbes(probes map[SourceName]ProbeResult) map[SourceName]ProbeResult {
+	if probes == nil {
+		return nil
+	}
+	out := make(map[SourceName]ProbeResult, len(probes))
+	for source, probe := range probes {
+		out[source] = probe
+	}
+	return out
 }

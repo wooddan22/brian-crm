@@ -24,6 +24,8 @@ func (h ScaffoldHarness) RunScenario(ctx context.Context, scenario Scenario) (Ou
 		return runPhase1AccessCheckScenario(ctx, scenario)
 	case ActionDiagnostics:
 		return runPhase2DiagnosticsScenario(ctx, scenario)
+	case ActionStartup, ActionForeground, ActionRetry, ActionCheckAccess:
+		return runPhase3AccessLifecycleScenario(ctx, scenario)
 	default:
 		return Outcome{}, ErrNotImplemented
 	}
@@ -65,6 +67,18 @@ func runPhase2DiagnosticsScenario(ctx context.Context, scenario Scenario) (Outco
 		}
 	}
 	return Service{Store: store}.Diagnostics(ctx)
+}
+
+func runPhase3AccessLifecycleScenario(ctx context.Context, scenario Scenario) (Outcome, error) {
+	now := scenario.Now
+	if now.IsZero() {
+		now = time.Date(2026, 6, 25, 12, 0, 0, 0, time.UTC)
+	}
+	return Service{Checker: scenarioAccessChecker{scenario: scenario}}.CheckAccess(ctx, CheckRequest{
+		Reason:         scenario.Action,
+		PreviousStates: scenario.SourceStates,
+		Now:            now,
+	})
 }
 
 func scenarioStatesOrDefault(states map[SourceName]AccessState) map[SourceName]AccessState {
@@ -204,4 +218,22 @@ func (p staticSourceProbe) Source() SourceName {
 
 func (p staticSourceProbe) ProbeAccess(context.Context) (ProbeResult, error) {
 	return p.result, p.err
+}
+
+type scenarioAccessChecker struct {
+	scenario Scenario
+}
+
+func (c scenarioAccessChecker) CheckAccess(ctx context.Context, req CheckRequest) (CheckResult, error) {
+	scenario := c.scenario
+	scenario.Action = req.Reason
+	if scenario.Now.IsZero() {
+		scenario.Now = req.Now
+	}
+	result, err := phase1CheckResult(ctx, scenario)
+	if result.CheckedAt.IsZero() {
+		result.CheckedAt = req.Now
+	}
+	result.Elapsed = scenario.Elapsed
+	return result, err
 }
