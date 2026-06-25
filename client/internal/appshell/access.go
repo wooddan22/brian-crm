@@ -11,6 +11,7 @@ import (
 // native app facade.
 type SourceAccessService interface {
 	CheckAccess(context.Context, sourceaccess.CheckRequest) (sourceaccess.Outcome, error)
+	RunSyncWithAccessGate(context.Context, sourceaccess.SyncGateRequest) (sourceaccess.Outcome, error)
 }
 
 // CheckAccess performs a local source access refresh without requiring cloud
@@ -51,7 +52,18 @@ func (a *App) AccessDiagnostics(ctx context.Context) (sourceaccess.Outcome, erro
 // RunSyncWithAccessGate performs the access preflight used before manual or
 // scheduled sync admission.
 func (a *App) RunSyncWithAccessGate(ctx context.Context, action sourceaccess.Action) (sourceaccess.Outcome, error) {
-	return sourceaccess.Outcome{}, sourceaccess.ErrNotImplemented
+	outcome, err := a.sourceAccessService().RunSyncWithAccessGate(ctx, sourceaccess.SyncGateRequest{
+		Action: action,
+		Stale:  true,
+	})
+	if !outcome.CheckBeforeSync {
+		outcome.CheckBeforeSync = true
+	}
+	if err != nil {
+		outcome.RecoverableErrorShown = true
+		outcome.Crashed = false
+	}
+	return outcome, err
 }
 
 func (a *App) runAccessRefresh(ctx context.Context, action sourceaccess.Action) (sourceaccess.Outcome, error) {

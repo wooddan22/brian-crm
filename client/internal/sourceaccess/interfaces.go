@@ -73,6 +73,7 @@ type SyncGate interface {
 // or scheduled sync work is admitted.
 type SyncGateRequest struct {
 	Action       Action
+	SourceOrder  []SourceName
 	SourceStates map[SourceName]AccessState
 	Stale        bool
 }

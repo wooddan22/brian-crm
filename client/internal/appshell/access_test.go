@@ -172,6 +172,10 @@ func (s *recordingSourceAccessService) CheckAccess(_ context.Context, req source
 	return s.outcome, s.err
 }
 
+func (s *recordingSourceAccessService) RunSyncWithAccessGate(context.Context, sourceaccess.SyncGateRequest) (sourceaccess.Outcome, error) {
+	return sourceaccess.Outcome{}, sourceaccess.ErrNotImplemented
+}
+
 func assertSourceAccessReason(t *testing.T, service *recordingSourceAccessService, want sourceaccess.Action) {
 	t.Helper()
 	if len(service.calls) != 1 {

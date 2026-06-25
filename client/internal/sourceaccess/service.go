@@ -48,8 +48,72 @@ func (s Service) OpenSystemSettings(context.Context) (Outcome, error) {
 
 // RunSyncWithAccessGate refreshes stale access state before sync and admits
 // only sources whose latest state is Ready.
-func (s Service) RunSyncWithAccessGate(context.Context, SyncGateRequest) (Outcome, error) {
-	return Outcome{}, ErrNotImplemented
+func (s Service) RunSyncWithAccessGate(ctx context.Context, req SyncGateRequest) (Outcome, error) {
+	states := cloneStates(req.SourceStates)
+	var probes map[SourceName]ProbeResult
+	checked := false
+
+	if states == nil && s.Store != nil {
+		snapshot, err := s.Store.LoadAccessSnapshot(ctx)
+		if err != nil {
+			return recoverableSyncGateOutcome(), err
+		}
+		states = cloneStates(snapshot.LatestStates)
+	}
+
+	if req.Stale {
+		if s.Checker == nil {
+			return Outcome{}, ErrNotImplemented
+		}
+		result, err := s.Checker.CheckAccess(ctx, CheckRequest{
+			Reason:         req.Action,
+			PreviousStates: states,
+		})
+		if err != nil {
+			return recoverableSyncGateOutcome(), err
+		}
+		if s.Store != nil {
+			if err := s.Store.SaveAccessResult(ctx, result); err != nil {
+				outcome := recoverableSyncGateOutcome()
+				outcome.SourceStates = cloneStates(result.States)
+				outcome.ProbeResults = cloneProbes(result.Probes)
+				return outcome, err
+			}
+		}
+		states = cloneStates(result.States)
+		probes = cloneProbes(result.Probes)
+		checked = true
+	}
+
+	if states == nil {
+		states = map[SourceName]AccessState{}
+	}
+	gate := s.SyncGate
+	if gate == nil {
+		gate = DefaultSyncGate{}
+	}
+	req.SourceStates = states
+	result, err := gate.GateSync(ctx, req)
+	if err != nil {
+		return recoverableSyncGateOutcome(), err
+	}
+
+	outcome := Outcome{
+		SourceStates:        cloneStates(states),
+		ProbeResults:        probes,
+		CheckStarted:        checked,
+		CheckFinished:       checked,
+		CheckBeforeSync:     result.CheckBeforeSync,
+		TopLevelStatus:      result.TopLevelStatus,
+		SyncedSources:       append([]SourceName(nil), result.ReadySources...),
+		SkippedSources:      cloneSkippedSources(result.SkippedSources),
+		ExtractionWork:      len(result.ReadySources),
+		UploadWork:          len(result.ReadySources),
+		NetworkCalls:        0,
+		CloudConfigRequired: false,
+		Crashed:             false,
+	}
+	return outcome, nil
 }
 
 // Diagnostics returns sanitized source-access diagnostics for support and copy
@@ -98,6 +162,16 @@ func recoverableAccessCheckOutcome(req CheckRequest) Outcome {
 	}
 }
 
+func recoverableSyncGateOutcome() Outcome {
+	return Outcome{
+		CheckStarted:          true,
+		CheckFinished:         true,
+		CheckBeforeSync:       true,
+		RecoverableErrorShown: true,
+		Crashed:               false,
+	}
+}
+
 func anyNeedsFullDiskAccess(states map[SourceName]AccessState) bool {
 	for _, state := range states {
 		if state == StateNeedsFullDiskAccess {
@@ -114,6 +188,17 @@ func cloneProbes(probes map[SourceName]ProbeResult) map[SourceName]ProbeResult {
 	out := make(map[SourceName]ProbeResult, len(probes))
 	for source, probe := range probes {
 		out[source] = probe
+	}
+	return out
+}
+
+func cloneSkippedSources(skipped map[SourceName]string) map[SourceName]string {
+	if skipped == nil {
+		return nil
+	}
+	out := make(map[SourceName]string, len(skipped))
+	for source, reason := range skipped {
+		out[source] = reason
 	}
 	return out
 }

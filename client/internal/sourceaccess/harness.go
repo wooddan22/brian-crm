@@ -26,6 +26,8 @@ func (h ScaffoldHarness) RunScenario(ctx context.Context, scenario Scenario) (Ou
 		return runPhase2DiagnosticsScenario(ctx, scenario)
 	case ActionStartup, ActionForeground, ActionRetry, ActionCheckAccess:
 		return runPhase3AccessLifecycleScenario(ctx, scenario)
+	case ActionBeforeManualSync, ActionBeforeScheduled, ActionRunSync:
+		return runPhase4SyncGateScenario(ctx, scenario)
 	default:
 		return Outcome{}, ErrNotImplemented
 	}
@@ -78,6 +80,19 @@ func runPhase3AccessLifecycleScenario(ctx context.Context, scenario Scenario) (O
 		Reason:         scenario.Action,
 		PreviousStates: scenario.SourceStates,
 		Now:            now,
+	})
+}
+
+func runPhase4SyncGateScenario(ctx context.Context, scenario Scenario) (Outcome, error) {
+	service := Service{}
+	if scenario.StaleAccessState {
+		service.Checker = scenarioSyncChecker{scenario: scenario}
+	}
+	return service.RunSyncWithAccessGate(ctx, SyncGateRequest{
+		Action:       scenario.Action,
+		SourceOrder:  []SourceName{SourceAppleMail, SourceMessages},
+		SourceStates: scenarioStatesOrDefault(scenario.SourceStates),
+		Stale:        scenario.StaleAccessState,
 	})
 }
 
@@ -236,4 +251,23 @@ func (c scenarioAccessChecker) CheckAccess(ctx context.Context, req CheckRequest
 	}
 	result.Elapsed = scenario.Elapsed
 	return result, err
+}
+
+type scenarioSyncChecker struct {
+	scenario Scenario
+}
+
+func (c scenarioSyncChecker) CheckAccess(ctx context.Context, req CheckRequest) (CheckResult, error) {
+	scenario := c.scenario
+	scenario.Action = req.Reason
+	if scenario.Now.IsZero() {
+		scenario.Now = req.Now
+	}
+	states := scenarioStatesOrDefault(scenario.SourceStates)
+	return CheckResult{
+		States:    states,
+		Probes:    scenarioProbesForStates(states),
+		CheckedAt: scenario.Now,
+		Elapsed:   scenario.Elapsed,
+	}, ctx.Err()
 }

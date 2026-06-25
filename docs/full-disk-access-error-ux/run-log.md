@@ -84,6 +84,27 @@
     - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/internal/appshell ./client/internal/sourceaccess -count=1`: pass with escalated loopback permission for existing `httptest` suites
     - `FULL_DISK_ACCESS_ERROR_UX_ACCEPTANCE=1 GOCACHE=/private/tmp/brian-crm-gocache go test ./client/tests/acceptance -run 'TestFullDiskAccessAC(1PerSourceAccessStates|2EvidenceBasedPermissionReporting|3StartupAccessCheckDoesNotScanOrUpload|5ForegroundAndRetryRefreshVisibleStatus|8CheckAccessBeforePairingNeedsNoCloud|19MetadataOnlyAccessChecks|20PersistAccessDiagnostics|23ReadOnlyProbing)$' -count=1`: pass
     - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/... -count=1`: pass with escalated loopback permission for existing `httptest` suites
+- Phase 4: Pre-Sync Gate And Partial Source Execution
+  - status: complete
+  - tests added:
+    - `client/internal/sourceaccess/sync_gate_test.go`
+    - `client/internal/appshell/access_sync_test.go`
+  - acceptance switched on:
+    - AC-4
+    - AC-12
+    - AC-13
+  - ACs closed:
+    - AC-4
+    - AC-12
+    - AC-13
+  - partial:
+    - AC-14
+  - verification:
+    - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/internal/sourceaccess -run 'Test(DefaultSyncGate|ServiceRunSyncWithAccessGate)' -count=1`: pass
+    - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/internal/appshell -run 'TestRunSyncWithAccessGate' -count=1`: pass
+    - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/internal/appshell ./client/internal/sourceaccess -count=1`: pass with escalated loopback permission for existing `httptest` suites
+    - `FULL_DISK_ACCESS_ERROR_UX_ACCEPTANCE=1 GOCACHE=/private/tmp/brian-crm-gocache go test ./client/tests/acceptance -run 'TestFullDiskAccessAC(1PerSourceAccessStates|2EvidenceBasedPermissionReporting|3StartupAccessCheckDoesNotScanOrUpload|4PreSyncAccessCheckRunsOnlyReadySources|5ForegroundAndRetryRefreshVisibleStatus|8CheckAccessBeforePairingNeedsNoCloud|12PartialAccessSync|13AllSourcesBlocked|19MetadataOnlyAccessChecks|20PersistAccessDiagnostics|23ReadOnlyProbing)$' -count=1`: pass
+    - `GOCACHE=/private/tmp/brian-crm-gocache go test ./client/... -count=1`: pass with escalated loopback permission for existing `httptest` suites
 
 ## Soft flags
 - type: interpretation
@@ -101,6 +122,11 @@
   what: Added `appshell.Dependencies.SourceAccess` behind a narrow `SourceAccessService` interface.
   why: The approved app-shell facade needed an injectable source-access lifecycle seam, and this keeps Phase 3 wiring local to the app boundary.
   check: Future phases should reuse the seam for presenter commands instead of adding parallel source-access entry points.
+- type: interface-fix
+  phase: 4
+  what: Added optional `SyncGateRequest.SourceOrder` and extended the app-shell source-access seam with `RunSyncWithAccessGate`.
+  why: The approved Phase 4 behavior requires preserving source order and routing manual/background sync through the pre-sync gate, while the scaffold only exposed source states as a map at the gate request boundary.
+  check: Future sync or presenter work should pass an explicit source order when user-configured source ordering is introduced; the current default remains Apple Mail then Messages.
 
 ## Hard ejects
 
