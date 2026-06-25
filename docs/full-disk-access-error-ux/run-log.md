@@ -18,6 +18,7 @@
   - `FULL_DISK_ACCESS_ERROR_UX_ACCEPTANCE=1 GOCACHE=/private/tmp/brian-crm-gocache go test ./client/tests/acceptance -run FullDiskAccess -count=1`: failing only through `full disk access error UX not implemented` scaffold paths.
 - Setup note:
   - `testing-strategy.md` has unchecked Reviewed/Approved boxes, while `scaffold.md` records the acceptance suite as approved and good red. Proceeding under the user's explicit request and the scaffold approval.
+  - The scaffold artifacts were already present as untracked files before orchestration began. After Phase 1 verification, they were committed as `f4830fd Add full disk access scaffold artifacts` so subsequent phase checkpoints operate on a fully tracked branch state.
 
 ## Phase results
 - Phase 1: Source Access Model And Probe Classification
