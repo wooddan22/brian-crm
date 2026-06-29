@@ -78,6 +78,7 @@ type Dependencies struct {
 	DeviceClient     DeviceConnectionClient
 	MetadataProvider DeviceMetadataProvider
 	ForbiddenSync    ForbiddenSyncSentinel
+	SourceAccess     SourceAccessService
 	SyncCoordinator  SyncCoordinator
 	SyncSources      []syncengine.SourceRunner
 	SyncStatusStore  syncengine.StatusStore

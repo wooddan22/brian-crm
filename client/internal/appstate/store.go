@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
+
+	"salesdeal/client/internal/sourceaccess"
 
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -237,6 +240,169 @@ func (s *SQLiteStore) SaveSyncBookkeeping(ctx context.Context, item SyncBookkeep
 	return err
 }
 
+// SaveAccessResult persists the latest source-access state for each source and
+// appends sanitized access-check summaries, retaining only the most recent 50.
+func (s *SQLiteStore) SaveAccessResult(ctx context.Context, result sourceaccess.CheckResult) error {
+	db, err := s.open(ctx)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	checkedAt := result.CheckedAt
+	if checkedAt.IsZero() {
+		checkedAt = time.Now().UTC()
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	for source, state := range result.States {
+		probe := result.Probes[source]
+		if probe.State == "" {
+			probe.State = state
+		}
+		failureCategory := sourceaccess.RedactDiagnosticsText(probe.FailureCategory, nil)
+		expectedPathCategory := sanitizedPathCategory(source, probe.ExpectedPathCategory)
+		var lastSuccessful any
+		if state == sourceaccess.StateReady {
+			lastSuccessful = checkedAt.UTC().Format(time.RFC3339Nano)
+		} else {
+			var existing sql.NullString
+			err := tx.QueryRowContext(ctx, `
+				SELECT last_successful_checked_at
+				FROM source_access_latest
+				WHERE source = ?
+			`, string(source)).Scan(&existing)
+			if err == nil && existing.Valid && existing.String != "" {
+				lastSuccessful = existing.String
+			} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				tx.Rollback()
+				return err
+			}
+		}
+
+		checkedAtText := checkedAt.UTC().Format(time.RFC3339Nano)
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO source_access_latest(source, state, checked_at, last_successful_checked_at, failure_category, expected_path_category, updated_at)
+			VALUES(?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(source) DO UPDATE SET
+				state = excluded.state,
+				checked_at = excluded.checked_at,
+				last_successful_checked_at = excluded.last_successful_checked_at,
+				failure_category = excluded.failure_category,
+				expected_path_category = excluded.expected_path_category,
+				updated_at = excluded.updated_at
+		`, string(source), string(state), checkedAtText, lastSuccessful, failureCategory, expectedPathCategory, checkedAtText); err != nil {
+			tx.Rollback()
+			return err
+		}
+		id := fmt.Sprintf("source-access-%s-%d", source, checkedAt.UTC().UnixNano())
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR REPLACE INTO source_access_summaries(id, source, state, checked_at, failure_category, expected_path_category)
+			VALUES(?, ?, ?, ?, ?, ?)
+		`, id, string(source), string(state), checkedAtText, failureCategory, expectedPathCategory); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM source_access_summaries
+		WHERE rowid NOT IN (
+			SELECT rowid
+			FROM source_access_summaries
+			ORDER BY checked_at DESC, rowid DESC
+			LIMIT 50
+		)
+	`); err != nil {
+		tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+// LoadAccessSnapshot loads the latest per-source access state plus the last
+// successful access-check time per source.
+func (s *SQLiteStore) LoadAccessSnapshot(ctx context.Context) (sourceaccess.Snapshot, error) {
+	db, err := s.open(ctx)
+	if err != nil {
+		return sourceaccess.Snapshot{}, err
+	}
+	defer db.Close()
+
+	rows, err := db.QueryContext(ctx, `
+		SELECT source, state, last_successful_checked_at
+		FROM source_access_latest
+	`)
+	if err != nil {
+		return sourceaccess.Snapshot{}, err
+	}
+	defer rows.Close()
+
+	snapshot := sourceaccess.Snapshot{
+		LatestStates:        make(map[sourceaccess.SourceName]sourceaccess.AccessState),
+		LastSuccessfulCheck: make(map[sourceaccess.SourceName]time.Time),
+	}
+	for rows.Next() {
+		var source, state string
+		var lastSuccess sql.NullString
+		if err := rows.Scan(&source, &state, &lastSuccess); err != nil {
+			return sourceaccess.Snapshot{}, err
+		}
+		sourceName := sourceaccess.SourceName(source)
+		snapshot.LatestStates[sourceName] = sourceaccess.AccessState(state)
+		if lastSuccess.Valid && lastSuccess.String != "" {
+			parsed, err := time.Parse(time.RFC3339Nano, lastSuccess.String)
+			if err != nil {
+				return sourceaccess.Snapshot{}, err
+			}
+			snapshot.LastSuccessfulCheck[sourceName] = parsed
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return sourceaccess.Snapshot{}, err
+	}
+	summaries, err := s.LoadAccessSummaries(ctx, 50)
+	if err != nil {
+		return sourceaccess.Snapshot{}, err
+	}
+	snapshot.Summaries = summaries
+	return snapshot, nil
+}
+
+// LoadAccessSummaries returns newest-first sanitized source-access summaries,
+// capped by both the caller limit and the durable last-50 retention policy.
+func (s *SQLiteStore) LoadAccessSummaries(ctx context.Context, limit int) ([]sourceaccess.Summary, error) {
+	db, err := s.open(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	if limit <= 0 || limit > 50 {
+		limit = 50
+	}
+	rows, err := db.QueryContext(ctx, `
+		SELECT source, state, checked_at, failure_category, expected_path_category
+		FROM source_access_summaries
+		ORDER BY checked_at DESC, rowid DESC
+		LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var summaries []sourceaccess.Summary
+	for rows.Next() {
+		summary, err := scanSourceAccessSummary(rows)
+		if err != nil {
+			return nil, err
+		}
+		summaries = append(summaries, summary)
+	}
+	return summaries, rows.Err()
+}
+
 func (s *SQLiteStore) open(ctx context.Context) (*sql.DB, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -278,6 +444,23 @@ func ensureSchema(ctx context.Context, db *sql.DB) error {
 			updated_at TEXT NOT NULL,
 			PRIMARY KEY(source_system, source_account)
 		)`,
+		`CREATE TABLE IF NOT EXISTS source_access_latest (
+			source TEXT PRIMARY KEY,
+			state TEXT NOT NULL,
+			checked_at TEXT NOT NULL,
+			last_successful_checked_at TEXT,
+			failure_category TEXT NOT NULL,
+			expected_path_category TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS source_access_summaries (
+			id TEXT PRIMARY KEY,
+			source TEXT NOT NULL,
+			state TEXT NOT NULL,
+			checked_at TEXT NOT NULL,
+			failure_category TEXT NOT NULL,
+			expected_path_category TEXT NOT NULL
+		)`,
 	}
 	for _, stmt := range statements {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
@@ -285,6 +468,64 @@ func ensureSchema(ctx context.Context, db *sql.DB) error {
 		}
 	}
 	return nil
+}
+
+func scanSourceAccessSummary(scanner statusScanner) (sourceaccess.Summary, error) {
+	var summary sourceaccess.Summary
+	var source, state, checkedAt string
+	if err := scanner.Scan(&source, &state, &checkedAt, &summary.FailureCategory, &summary.ExpectedPathCategory); err != nil {
+		return sourceaccess.Summary{}, err
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, checkedAt)
+	if err != nil {
+		return sourceaccess.Summary{}, err
+	}
+	summary.Source = sourceaccess.SourceName(source)
+	summary.State = sourceaccess.AccessState(state)
+	summary.CheckedAt = parsed
+	return summary, nil
+}
+
+func sanitizedPathCategory(source sourceaccess.SourceName, value string) string {
+	value = sourceaccess.RedactDiagnosticsText(value, nil)
+	switch {
+	case value == "":
+		if source == sourceaccess.SourceAppleMail {
+			return "apple_mail_store"
+		}
+		if source == sourceaccess.SourceMessages {
+			return "messages_database"
+		}
+		return "unknown"
+	case value == "apple_mail_store" || value == "messages_database" || value == "messages_attachments":
+		return value
+	case value == redactedValue():
+		return defaultPathCategory(source)
+	case containsFold(value, "Mail"):
+		return "apple_mail_store"
+	case containsFold(value, "Messages"):
+		return "messages_database"
+	default:
+		return value
+	}
+}
+
+func defaultPathCategory(source sourceaccess.SourceName) string {
+	if source == sourceaccess.SourceAppleMail {
+		return "apple_mail_store"
+	}
+	if source == sourceaccess.SourceMessages {
+		return "messages_database"
+	}
+	return "unknown"
+}
+
+func redactedValue() string {
+	return "[REDACTED]"
+}
+
+func containsFold(value, needle string) bool {
+	return strings.Contains(strings.ToLower(value), strings.ToLower(needle))
 }
 
 type statusScanner interface {
