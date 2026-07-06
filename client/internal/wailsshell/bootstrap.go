@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,10 @@ import (
 	"salesdeal/client/internal/appui"
 	"salesdeal/client/internal/auth"
 	"salesdeal/client/internal/sourceaccess"
+
+	"github.com/wailsapp/wails/v2"
+	wailsoptions "github.com/wailsapp/wails/v2/pkg/options"
+	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
 )
 
 // BootstrapOptions contains native-app startup inputs that are allowed to vary
@@ -23,6 +28,7 @@ type BootstrapOptions struct {
 	BundleIdentifier     string
 	ConfigDir            string
 	StatePath            string
+	FrontendAssets       fs.FS
 	UseKeychain          bool
 	ForcedStartupFailure string
 }
@@ -89,8 +95,25 @@ func RunDesktopApp(ctx context.Context, options BootstrapOptions) error {
 	if err != nil {
 		return err
 	}
-	_, _ = runtime.Presenter.Render(ctx)
-	return nil
+	boundApp, err := NewBoundApp(BindingOptions{
+		ShellPresenter:  runtime.Presenter,
+		AccessPresenter: runtime.Presenter,
+	})
+	if err != nil {
+		return err
+	}
+	return wails.Run(&wailsoptions.App{
+		Title:  runtime.Options.AppName,
+		Width:  920,
+		Height: 720,
+		AssetServer: &assetserver.Options{
+			Assets: runtime.Options.FrontendAssets,
+		},
+		BackgroundColour: wailsoptions.NewRGB(248, 250, 252),
+		Bind: []interface{}{
+			boundApp,
+		},
+	})
 }
 
 func normalizeBootstrapOptions(options BootstrapOptions) (BootstrapOptions, error) {
@@ -109,6 +132,9 @@ func normalizeBootstrapOptions(options BootstrapOptions) (BootstrapOptions, erro
 	}
 	if strings.TrimSpace(options.StatePath) == "" {
 		options.StatePath = filepath.Join(options.ConfigDir, "app-state.sqlite")
+	}
+	if options.FrontendAssets == nil {
+		options.FrontendAssets = os.DirFS(filepath.Join("frontend", "dist"))
 	}
 	return options, nil
 }

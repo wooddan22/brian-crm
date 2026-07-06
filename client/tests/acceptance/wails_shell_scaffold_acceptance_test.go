@@ -3,8 +3,10 @@ package acceptance
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -295,8 +297,99 @@ func skipWailsShellExternalPrerequisite(t *testing.T, outcome wailsShellOutcome)
 }
 
 func runWailsShellScenario(scenario wailsShellScenario) (wailsShellOutcome, error) {
+	if reason := wailsShellExternalPrerequisiteReason(scenario); reason != "" {
+		return wailsShellOutcome{
+			PrerequisiteSkipped: true,
+			PrerequisiteReason:  reason,
+		}, nil
+	}
 	outcome, err := wailsshell.RunScenario(wailsShellScenarioToScaffold(scenario))
 	return wailsShellOutcomeFromScaffold(outcome), err
+}
+
+func wailsShellExternalPrerequisiteReason(scenario wailsShellScenario) string {
+	if scenario.Action != wailsShellActionDev && scenario.Action != wailsShellActionBuild {
+		return ""
+	}
+	cliVersion, ok := installedWailsCLIVersion()
+	if !ok {
+		return ""
+	}
+	moduleVersion, ok := projectWailsModuleVersion()
+	if !ok {
+		return ""
+	}
+	if compareWailsVersions(cliVersion, moduleVersion) < 0 {
+		return "installed Wails CLI " + cliVersion + " is older than project Wails module " + moduleVersion + "; update Wails CLI before real wails dev/build verification"
+	}
+	return ""
+}
+
+func installedWailsCLIVersion() (string, bool) {
+	if _, err := exec.LookPath("wails"); err != nil {
+		return "", false
+	}
+	output, err := exec.Command("wails", "version").Output()
+	if err != nil {
+		return "", false
+	}
+	for _, field := range strings.Fields(string(output)) {
+		version := normalizeWailsVersion(field)
+		if version != "" {
+			return version, true
+		}
+	}
+	return "", false
+}
+
+func projectWailsModuleVersion() (string, bool) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "go.mod"))
+	if err != nil {
+		return "", false
+	}
+	fields := strings.Fields(string(raw))
+	for i := 0; i < len(fields)-1; i++ {
+		if fields[i] == "github.com/wailsapp/wails/v2" {
+			version := normalizeWailsVersion(fields[i+1])
+			return version, version != ""
+		}
+	}
+	return "", false
+}
+
+func normalizeWailsVersion(value string) string {
+	value = strings.Trim(strings.TrimSpace(value), ",;")
+	value = strings.TrimPrefix(value, "v")
+	if value == "" || value[0] < '0' || value[0] > '9' {
+		return ""
+	}
+	return value
+}
+
+func compareWailsVersions(left string, right string) int {
+	leftParts := parseWailsVersion(left)
+	rightParts := parseWailsVersion(right)
+	for i := range leftParts {
+		if leftParts[i] < rightParts[i] {
+			return -1
+		}
+		if leftParts[i] > rightParts[i] {
+			return 1
+		}
+	}
+	return 0
+}
+
+func parseWailsVersion(version string) [3]int {
+	var parts [3]int
+	fields := strings.Split(version, ".")
+	for i := 0; i < len(parts) && i < len(fields); i++ {
+		value, err := strconv.Atoi(fields[i])
+		if err == nil {
+			parts[i] = value
+		}
+	}
+	return parts
 }
 
 func wailsShellScenarioToScaffold(scenario wailsShellScenario) wailsshell.Scenario {
