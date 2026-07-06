@@ -683,7 +683,12 @@ func newRealAppleMailFixtureRoot(t *testing.T, fixture realAppleMailFixture) rea
 		if message.MessageFileMissing {
 			continue
 		}
-		files[filepath.Join(root, "Messages", message.SourceMailbox, message.SourceMessageID+".emlx")] = message.BodyText + "\n" + message.BodyHTML
+		messagePath := filepath.Join(root, "Messages", message.SourceMailbox, message.SourceMessageID+".emlx")
+		if message.CorruptBody {
+			files[messagePath] = "99\nshort"
+			continue
+		}
+		files[messagePath] = message.BodyText + "\n" + message.BodyHTML
 	}
 	for path, contents := range files {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

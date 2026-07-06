@@ -153,9 +153,15 @@ func (a Adapter) Scan(ctx context.Context, request ScanRequest) (ScanResult, err
 		return result, err
 	}
 	result.Store = filterStoreForDefaultMailboxScope(store)
-	result.ScannedMailboxIDs = includedMailboxIDs(result.Store.Mailboxes, result.Store.Messages)
 	result.Metadata.Scanned = len(result.Store.Messages)
+	enriched, enrichment := enrichStoreWithMessageFiles(ctx, mailRoot.Path, result.Store, EMLXReader{})
+	result.Store = enriched
+	result.AccessTrace.MessageFilesReadOnly = enrichment.messageFilesReadOnly
+	result.Diagnostics = append(result.Diagnostics, enrichment.diagnostics...)
+	result.Metadata.Skipped = enrichment.skipped
 	result.Metadata.Emitted = len(result.Store.Messages)
+	result.CursorProposal = enrichment.cursorProposal
+	result.ScannedMailboxIDs = includedMailboxIDs(result.Store.Mailboxes, result.Store.Messages)
 	return result, nil
 }
 
@@ -340,6 +346,137 @@ func sourceFailureKind(err error) string {
 		return sourceErr.Kind
 	}
 	return classifySourceFailure(err)
+}
+
+type messageFileEnrichment struct {
+	messageFilesReadOnly bool
+	diagnostics          []string
+	skipped              int
+	cursorProposal       localmail.AppleMailCursor
+}
+
+func enrichStoreWithMessageFiles(ctx context.Context, root string, store localmail.AppleMailStore, reader MessageFileReader) (localmail.AppleMailStore, messageFileEnrichment) {
+	enrichment := messageFileEnrichment{}
+	enriched := store
+	enriched.Messages = make([]localmail.AppleMailRecord, 0, len(store.Messages))
+	for _, record := range store.Messages {
+		if err := ctx.Err(); err != nil {
+			enrichment.diagnostics = append(enrichment.diagnostics, "schema parse warning count=1")
+			enrichment.skipped++
+			enrichment.cursorProposal = advanceAdapterCursorProposal(enrichment.cursorProposal, record)
+			continue
+		}
+		enrichment.messageFilesReadOnly = true
+		fileResult, err := reader.ReadMessageFile(ctx, MessageFileRequest{
+			Path:            messageFilePath(root, record),
+			SourceMailbox:   record.SourceMailbox,
+			SourceMessageID: record.SourceMessageID,
+		})
+		if err != nil {
+			if deterministicMessageFileFailure(err) {
+				enrichment.skipped++
+				enrichment.cursorProposal = advanceAdapterCursorProposal(enrichment.cursorProposal, record)
+				enrichment.diagnostics = append(enrichment.diagnostics, sanitizedMessageFileDiagnostics(fileResult.Diagnostics, "schema parse warning count=1")...)
+				continue
+			}
+			enrichment.skipped++
+			enrichment.cursorProposal = advanceAdapterCursorProposal(enrichment.cursorProposal, record)
+			enrichment.diagnostics = append(enrichment.diagnostics, "schema parse warning count=1")
+			continue
+		}
+		record.BodyText = fileResult.BodyText
+		record.BodyHTML = fileResult.BodyHTML
+		record.RawHeaders = mergeThreadingHeaders(record.RawHeaders, fileResult.RawHeaders)
+		if len(fileResult.Diagnostics) > 0 {
+			record.MalformedHeaders = true
+			enrichment.diagnostics = append(enrichment.diagnostics, sanitizedMessageFileDiagnostics(fileResult.Diagnostics, "")...)
+		}
+		enriched.Messages = append(enriched.Messages, record)
+		enrichment.cursorProposal = advanceAdapterCursorProposal(enrichment.cursorProposal, record)
+	}
+	return enriched, enrichment
+}
+
+func messageFilePath(root string, record localmail.AppleMailRecord) string {
+	return filepath.Join(root, "Messages", strings.TrimSpace(record.SourceMailbox), strings.TrimSpace(record.SourceMessageID)+".emlx")
+}
+
+func deterministicMessageFileFailure(err error) bool {
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, ErrMessageBodyUnavailable) ||
+		errors.Is(err, ErrMessageFileCorrupt)
+}
+
+func sanitizedMessageFileDiagnostics(inputs []string, fallback string) []string {
+	if len(inputs) == 0 {
+		if fallback == "" {
+			return nil
+		}
+		return []string{fallback}
+	}
+	out := make([]string, 0, len(inputs))
+	for _, input := range inputs {
+		sanitized := sanitizeProbeDiagnostic(input)
+		if sanitized == "" {
+			continue
+		}
+		out = append(out, sanitized)
+	}
+	if len(out) == 0 && fallback != "" {
+		out = append(out, fallback)
+	}
+	return out
+}
+
+func mergeThreadingHeaders(existing, parsed map[string]string) map[string]string {
+	if len(existing) == 0 && len(parsed) == 0 {
+		return nil
+	}
+	merged := make(map[string]string, len(existing)+len(parsed))
+	for key, value := range existing {
+		if strings.TrimSpace(value) != "" {
+			merged[key] = value
+		}
+	}
+	for key, value := range parsed {
+		if strings.TrimSpace(value) != "" {
+			merged[key] = value
+		}
+	}
+	return merged
+}
+
+func advanceAdapterCursorProposal(current localmail.AppleMailCursor, record localmail.AppleMailRecord) localmail.AppleMailCursor {
+	if current.MailboxID == "" && current.HighestRowID == 0 && current.LastSourceTimestamp.IsZero() && current.TieBreakerMessageID == "" {
+		return adapterCursorForRecord(record)
+	}
+	if adapterRecordAfterCursor(record, current) {
+		return adapterCursorForRecord(record)
+	}
+	return current
+}
+
+func adapterCursorForRecord(record localmail.AppleMailRecord) localmail.AppleMailCursor {
+	return localmail.AppleMailCursor{
+		MailboxID:             record.SourceMailbox,
+		HighestRowID:          record.RowID,
+		LastSourceTimestamp:   record.OccurredAt,
+		TieBreakerMessageID:   record.SourceMessageID,
+		IncludesCompoundParts: true,
+	}
+}
+
+func adapterRecordAfterCursor(record localmail.AppleMailRecord, cursor localmail.AppleMailCursor) bool {
+	if cursor.MailboxID != "" && record.SourceMailbox != cursor.MailboxID {
+		return true
+	}
+	if record.RowID != cursor.HighestRowID {
+		return record.RowID > cursor.HighestRowID
+	}
+	if !record.OccurredAt.Equal(cursor.LastSourceTimestamp) {
+		return record.OccurredAt.After(cursor.LastSourceTimestamp)
+	}
+	return record.SourceMessageID > cursor.TieBreakerMessageID
 }
 
 func discoverFixtureMessageRecords(root string) []localmail.AppleMailRecord {

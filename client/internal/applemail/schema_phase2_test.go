@@ -303,6 +303,14 @@ func newExtractionSQLiteRoot(t *testing.T, layout string, fixture extractionFixt
 			mustJSON(t, message.BCC),
 			mustJSON(t, message.RawHeaders),
 		)
+		messageID := sourceMessageIDForRecord(message.SourceMessageID, message.RowID)
+		messagePath := filepath.Join(root, "Messages", message.SourceMailbox, messageID+".emlx")
+		if err := os.MkdirAll(filepath.Dir(messagePath), 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q) error = %v", filepath.Dir(messagePath), err)
+		}
+		if err := os.WriteFile(messagePath, []byte("Body for "+messageID), 0o644); err != nil {
+			t.Fatalf("WriteFile(%q) error = %v", messagePath, err)
+		}
 	}
 	return root
 }

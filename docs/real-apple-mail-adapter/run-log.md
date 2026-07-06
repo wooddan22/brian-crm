@@ -54,6 +54,34 @@
   notes:
     - `Adapter.Scan` now selects Sonoma/Sequoia extractors after probe, reads synthetic fixture SQLite metadata read-only into `localmail.AppleMailStore`, preserves every non-excluded mailbox appearance before reader dedupe, filters default mailbox scope, and returns recoverable unsupported/permission/locked scan failures without watermark advancement.
     - Acceptance fixtures now create real synthetic `Envelope Index.sqlite` files with layout, capability, mailbox, subject, message, and source-failure tables while retaining sidecar and message files for later phases.
+- phase: Phase 3 - Message File And Body Extraction
+  status: complete
+  date: 2026-07-06
+  acs_closed: AC-4, AC-5, AC-6, AC-8, AC-9, AC-10, AC-11, AC-14, AC-16
+  partial_acs: AC-21, AC-23
+  tests_added:
+    - `client/internal/applemail/message_files_phase3_test.go`: `.emlx` parser coverage for plaintext plus HTML, HTML-only fallback, missing local bodies, corrupt files, missing files, valid and malformed threading headers, body/header limits, read-only access trace, no automation/network/write operations, and adapter-through-reader HTML fallback normalization.
+  acceptance_switched_on:
+    - AC-4: `TestRealAppleMailAC4ReadOnlySourceAccess`
+    - AC-10: `TestRealAppleMailAC10BodyExtractionPriority`
+    - AC-11: `TestRealAppleMailAC11HTMLBodyFallback`
+    - AC-14: `TestRealAppleMailAC14MessageLocalFailureHandling`
+    - AC-16: `TestRealAppleMailAC16StrictLocalOperation`
+  reinforced:
+    - AC-5: `TestRealAppleMailAC5RealAdapterFixtureScan`
+    - AC-6: `TestRealAppleMailAC6MessageIdentityPreservation`
+    - AC-8: `TestRealAppleMailAC8SourceMessageIDSelection`
+    - AC-9: `TestRealAppleMailAC9ThreadingHeaderPreservation`
+  verification:
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/applemail -count=1` passed
+    - `GOCACHE=/private/tmp/brian-crm-go-build REAL_APPLE_MAIL_ADAPTER_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestRealAppleMailAC(4ReadOnlySourceAccess|10BodyExtractionPriority|11HTMLBodyFallback|14MessageLocalFailureHandling|16StrictLocalOperation)$' -count=1` passed
+    - `GOCACHE=/private/tmp/brian-crm-go-build REAL_APPLE_MAIL_ADAPTER_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestRealAppleMailAC(1SupportedLayoutDiscovery|2UnsupportedLayoutRecovery|3RuntimeSchemaSelectionUsesCapabilitiesNotFolderNames|4ReadOnlySourceAccess|5RealAdapterFixtureScan|6MessageIdentityPreservation|7StableSourceAccountFallback|8SourceMessageIDSelection|9ThreadingHeaderPreservation|10BodyExtractionPriority|11HTMLBodyFallback|12MailboxAppearancePreservation|13DefaultMailboxScope|14MessageLocalFailureHandling|15SystemicFailureHandling|16StrictLocalOperation|17RootOverrideForFixtures)$' -count=1` passed
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/applemail ./client/tests/acceptance -count=1` passed
+    - Full gated Real Apple Mail sweep: 20/23 top-level AC tests passed, 3 failed, 0 skipped; failures remain in later phases: AC-18, AC-19, AC-20.
+  notes:
+    - `EMLXReader` now opens message files read-only, unwraps `.emlx` byte-count envelopes, reads MIME/plain/HTML bodies, derives readable text from HTML-only local bodies, preserves only valid threading headers, and returns deterministic local item failures for missing, corrupt, or locally unavailable bodies.
+    - `Adapter.Scan` now enriches schema metadata records with local message-file body/header content before `localmail.AppleMailReader` normalization, records message-file read-only access trace evidence, skips deterministic item-level body failures with sanitized count diagnostics, and advances the scan cursor proposal past skipped message-local failures.
+    - Acceptance and package fixtures now create concrete local message files for scan fixtures, including corrupt `.emlx` content when an existing fixture marks `CorruptBody`.
 
 ## Soft Flags
 - type: interpretation
