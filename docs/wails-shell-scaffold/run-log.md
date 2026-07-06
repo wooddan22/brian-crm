@@ -30,6 +30,18 @@
     - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/wailsshell -run 'Test(NewDesktopRuntime|WailsProjectMetadata)'`: passing.
     - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/wailsshell ./client/desktop ./client/tests/acceptance`: passing.
     - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/wailsshell ./client/tests/acceptance`: passing.
+- Phase 2 - Presenter Binding Facade: COMPLETE
+  - Implemented `wailsshell.NewBoundApp` and Wails-bound shell/access/manual-sync methods over injected `ShellPresenter` and `AccessPresenter` seams.
+  - Added delegation observation for supported utility actions without recording direct utility execution.
+  - Added recoverable shell/access fallback view models for nil and failing presenters, plus defensive redaction for binding view models, diagnostics, submitted pairing codes, raw bearer tokens, and token-like values.
+  - Kept Manual Sync as a visible non-executing placeholder with zero scan, extract, upload, or scheduled-sync counters.
+  - Added phase-scoped binding tests covering presenter delegation, manual-sync side effects, nil/failing presenter recovery, and binding redaction.
+  - Acceptance switched on: none. `RunScenario` remains Phase 5 harness ownership, so AC-4 was verified through Phase 2 binding tests rather than un-gating the acceptance harness.
+  - AC-4 closed at the binding facade; AC-5 and AC-9 advanced partially as planned.
+  - Verification:
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/wailsshell -run 'TestBoundApp'`: passing.
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/wailsshell ./client/tests/acceptance`: passing.
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/...`: passing.
 
 ## Soft flags
 - none
