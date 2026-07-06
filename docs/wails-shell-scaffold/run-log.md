@@ -21,8 +21,18 @@
   - `GOCACHE=/private/tmp/brian-crm-go-build WAILS_SHELL_SCAFFOLD_ACCEPTANCE=1 go test ./client/tests/acceptance -run WailsShell`: failing only through `wails shell scaffold not implemented`.
 
 ## Phase results
+- Phase 1 - Wails Project Root And Native Bootstrap: COMPLETE
+  - Implemented `wailsshell.NewDesktopRuntime` with local config file, SQLite app-state, token-store selection, source-access service, and `appui.Presenter` construction.
+  - Implemented startup failure projection for config, SQLite, and Keychain bootstrap failures through recoverable presenter state.
+  - Added phase-scoped tests for temporary local-boundary construction, recoverable startup failure state, and Wails project metadata scoped to `client/desktop/frontend`.
+  - Acceptance switched on: none. AC-1, AC-2, AC-3, and AC-8 advanced partially as planned; no AC fully closed in this phase.
+  - Verification:
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/wailsshell -run 'Test(NewDesktopRuntime|WailsProjectMetadata)'`: passing.
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/wailsshell ./client/desktop ./client/tests/acceptance`: passing.
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/wailsshell ./client/tests/acceptance`: passing.
 
 ## Soft flags
+- none
 
 ## Hard ejects
 
