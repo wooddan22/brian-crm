@@ -119,10 +119,43 @@ func (a Adapter) Scan(ctx context.Context, request ScanRequest) (ScanResult, err
 		result.ErrorKind = localmail.AppleMailStatusUnsupportedStore
 		return result, sourceFailure(localmail.AppleMailStatusUnsupportedStore, localmail.ErrAppleMailUnsupportedStore)
 	}
-	result.Store = localmail.AppleMailStore{
-		Layout: report.SchemaDetector,
+	mailRoot, err := discoverMailRoot(root)
+	if err != nil {
+		if kind := classifySourceFailure(err); kind != "" {
+			result.Recoverable = true
+			result.ErrorKind = kind
+			return result, sourceFailure(kind, err)
+		}
+		return result, err
 	}
-	result.Store.Messages = discoverFixtureMessageRecords(root)
+	extractor, ok := extractorForSchema(report.SchemaDetector)
+	if !ok {
+		result.Recoverable = true
+		result.ErrorKind = localmail.AppleMailStatusUnsupportedStore
+		return result, sourceFailure(localmail.AppleMailStatusUnsupportedStore, localmail.ErrAppleMailUnsupportedStore)
+	}
+	store, err := extractor.ExtractStore(ctx, ExtractRequest{
+		Root:       mailRoot,
+		SchemaName: report.SchemaDetector,
+		BatchSize:  request.BatchSize,
+	})
+	if err != nil {
+		if errors.Is(err, localmail.ErrAppleMailUnsupportedStore) {
+			result.Recoverable = true
+			result.ErrorKind = localmail.AppleMailStatusUnsupportedStore
+			return result, sourceFailure(localmail.AppleMailStatusUnsupportedStore, err)
+		}
+		if kind := classifySourceFailure(err); kind != "" {
+			result.Recoverable = true
+			result.ErrorKind = kind
+			return result, sourceFailure(kind, err)
+		}
+		return result, err
+	}
+	result.Store = filterStoreForDefaultMailboxScope(store)
+	result.ScannedMailboxIDs = includedMailboxIDs(result.Store.Mailboxes, result.Store.Messages)
+	result.Metadata.Scanned = len(result.Store.Messages)
+	result.Metadata.Emitted = len(result.Store.Messages)
 	return result, nil
 }
 
@@ -225,6 +258,76 @@ func detectSupportedSchema(ctx context.Context, root MailRoot) (SchemaReport, er
 		Status:      localmail.AppleMailStatusUnsupportedStore,
 		Diagnostics: diagnostics,
 	}, nil
+}
+
+func extractorForSchema(schema string) (SchemaExtractor, bool) {
+	switch strings.ToLower(strings.TrimSpace(schema)) {
+	case "macos14-sonoma":
+		return SonomaExtractor{}, true
+	case "macos15-sequoia":
+		return SequoiaExtractor{}, true
+	default:
+		return nil, false
+	}
+}
+
+func filterStoreForDefaultMailboxScope(store localmail.AppleMailStore) localmail.AppleMailStore {
+	allowed := includedMailboxSet(store.Mailboxes, store.Messages)
+	if len(allowed) == 0 {
+		return store
+	}
+	filtered := store
+	filtered.Messages = make([]localmail.AppleMailRecord, 0, len(store.Messages))
+	for _, record := range store.Messages {
+		if _, ok := allowed[strings.TrimSpace(record.SourceMailbox)]; ok {
+			filtered.Messages = append(filtered.Messages, record)
+		}
+	}
+	return filtered
+}
+
+func includedMailboxIDs(mailboxes []localmail.AppleMailMailbox, records []localmail.AppleMailRecord) []string {
+	set := includedMailboxSet(mailboxes, records)
+	ids := make([]string, 0, len(set))
+	for id := range set {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func includedMailboxSet(mailboxes []localmail.AppleMailMailbox, records []localmail.AppleMailRecord) map[string]struct{} {
+	ids := map[string]struct{}{}
+	if len(mailboxes) > 0 {
+		for _, mailbox := range mailboxes {
+			id := strings.TrimSpace(mailbox.ID)
+			if id == "" || mailboxExcludedByDefault(mailbox) {
+				continue
+			}
+			ids[id] = struct{}{}
+		}
+		return ids
+	}
+	for _, record := range records {
+		id := strings.TrimSpace(record.SourceMailbox)
+		if id != "" {
+			ids[id] = struct{}{}
+		}
+	}
+	return ids
+}
+
+func mailboxExcludedByDefault(mailbox localmail.AppleMailMailbox) bool {
+	role := strings.ToLower(strings.TrimSpace(mailbox.Role))
+	if role == "" {
+		role = strings.ToLower(strings.TrimSpace(mailbox.ID))
+	}
+	switch role {
+	case "trash", "junk", "spam", "draft", "drafts":
+		return true
+	default:
+		return false
+	}
 }
 
 func sourceFailure(kind string, err error) error {

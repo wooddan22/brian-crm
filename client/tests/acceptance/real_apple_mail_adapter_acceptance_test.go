@@ -3,6 +3,8 @@ package acceptance
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -671,8 +673,8 @@ func newRealAppleMailFixtureRoot(t *testing.T, fixture realAppleMailFixture) rea
 			t.Fatalf("MkdirAll(%q) error = %v", path, err)
 		}
 	}
+	createRealAppleMailFixtureSQLite(t, filepath.Join(root, "Envelope Index.sqlite"), fixture)
 	files := map[string]string{
-		filepath.Join(root, "Envelope Index.sqlite"):     "layout=" + fixture.Layout + "\n",
 		filepath.Join(root, "Envelope Index.sqlite-shm"): "sidecar shm\n",
 		filepath.Join(root, "Envelope Index.sqlite-wal"): "sidecar wal\n",
 		filepath.Join(root, "fixture.capabilities"):      strings.Join(fixture.MissingRequiredCapabilities, "\n"),
@@ -692,6 +694,119 @@ func newRealAppleMailFixtureRoot(t *testing.T, fixture realAppleMailFixture) rea
 		}
 	}
 	return realAppleMailFixtureRoot{Path: root}
+}
+
+func createRealAppleMailFixtureSQLite(t *testing.T, path string, fixture realAppleMailFixture) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("MkdirAll(%q) error = %v", filepath.Dir(path), err)
+	}
+	db, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatalf("sql.Open(%q) error = %v", path, err)
+	}
+	defer db.Close()
+	for _, statement := range []string{
+		`CREATE TABLE apple_mail_fixture_layout (layout TEXT NOT NULL)`,
+		`CREATE TABLE apple_mail_missing_capabilities (capability TEXT NOT NULL)`,
+		`CREATE TABLE apple_mail_source_failures (kind TEXT NOT NULL)`,
+		`CREATE TABLE mailboxes (ROWID INTEGER PRIMARY KEY, mailbox_id TEXT NOT NULL, url TEXT NOT NULL, role TEXT)`,
+		`CREATE TABLE subjects (ROWID INTEGER PRIMARY KEY, subject TEXT)`,
+		`CREATE TABLE messages (
+			ROWID INTEGER PRIMARY KEY,
+			source_account TEXT,
+			account_metadata_key TEXT,
+			mailbox_id TEXT NOT NULL,
+			source_message_id TEXT,
+			source_thread_id TEXT,
+			date_sent TEXT,
+			subject_id INTEGER,
+			sender_email TEXT,
+			sender_name TEXT,
+			to_addresses_json TEXT,
+			cc_addresses_json TEXT,
+			bcc_addresses_json TEXT,
+			raw_headers_json TEXT
+		)`,
+	} {
+		mustRealAppleMailFixtureExec(t, db, statement)
+	}
+	mustRealAppleMailFixtureExec(t, db, `INSERT INTO apple_mail_fixture_layout (layout) VALUES (?)`, fixture.Layout)
+	for _, missing := range fixture.MissingRequiredCapabilities {
+		mustRealAppleMailFixtureExec(t, db, `INSERT INTO apple_mail_missing_capabilities (capability) VALUES (?)`, missing)
+	}
+	switch {
+	case fixture.PermissionDenied:
+		mustRealAppleMailFixtureExec(t, db, `INSERT INTO apple_mail_source_failures (kind) VALUES (?)`, localmail.AppleMailStatusPermissionDenied)
+	case fixture.LockedOrBusy:
+		mustRealAppleMailFixtureExec(t, db, `INSERT INTO apple_mail_source_failures (kind) VALUES (?)`, localmail.AppleMailStatusLockedOrBusy)
+	}
+	for idx, mailbox := range realAppleMailFixtureMailboxes(fixture) {
+		mustRealAppleMailFixtureExec(t, db, `INSERT INTO mailboxes (ROWID, mailbox_id, url, role) VALUES (?, ?, ?, ?)`, idx+1, mailbox.ID, "x-apple-mail://"+mailbox.ID, mailbox.Role)
+	}
+	for _, message := range fixture.Messages {
+		subjectID := message.RowID
+		mustRealAppleMailFixtureExec(t, db, `INSERT INTO subjects (ROWID, subject) VALUES (?, ?)`, subjectID, message.Subject)
+		mustRealAppleMailFixtureExec(t, db, `INSERT INTO messages (
+			ROWID, source_account, account_metadata_key, mailbox_id, source_message_id,
+			source_thread_id, date_sent, subject_id, sender_email, sender_name,
+			to_addresses_json, cc_addresses_json, bcc_addresses_json, raw_headers_json
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			message.RowID,
+			message.SourceAccount,
+			message.AccountMetadataKey,
+			message.SourceMailbox,
+			message.SourceMessageID,
+			message.SourceThreadID,
+			message.OccurredAt.UTC().Format(time.RFC3339Nano),
+			subjectID,
+			message.From.Email,
+			message.From.DisplayName,
+			mustRealAppleMailFixtureJSON(t, message.To),
+			mustRealAppleMailFixtureJSON(t, message.CC),
+			mustRealAppleMailFixtureJSON(t, message.BCC),
+			mustRealAppleMailFixtureJSON(t, message.RawHeaders),
+		)
+	}
+}
+
+func realAppleMailFixtureMailboxes(fixture realAppleMailFixture) []localmail.AppleMailMailbox {
+	if len(fixture.Mailboxes) > 0 {
+		return fixture.Mailboxes
+	}
+	seen := map[string]struct{}{}
+	mailboxes := []localmail.AppleMailMailbox{}
+	for _, message := range fixture.Messages {
+		id := strings.TrimSpace(message.SourceMailbox)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		mailboxes = append(mailboxes, localmail.AppleMailMailbox{ID: id, Role: id})
+	}
+	sort.Slice(mailboxes, func(i, j int) bool {
+		return mailboxes[i].ID < mailboxes[j].ID
+	})
+	return mailboxes
+}
+
+func mustRealAppleMailFixtureExec(t *testing.T, db *sql.DB, statement string, args ...any) {
+	t.Helper()
+	if _, err := db.Exec(statement, args...); err != nil {
+		t.Fatalf("Exec(%q) error = %v", statement, err)
+	}
+}
+
+func mustRealAppleMailFixtureJSON(t *testing.T, value any) string {
+	t.Helper()
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+	return string(encoded)
 }
 
 func realAppleMailFixtureMessage(rowID int64, account, mailbox, sourceMessageID string) realAppleMailMessageFixture {

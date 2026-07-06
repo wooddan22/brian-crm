@@ -33,6 +33,27 @@
     - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/applemail ./client/tests/acceptance -count=1` passed
   notes:
     - Probe now resolves default `~/Library/Mail` roots, honors explicit overrides, discovers version folders as hints only, opens SQLite through read-only DSNs, and reports recoverable unsupported/permission/locked classifications with sanitized diagnostics.
+- phase: Phase 2 - Schema-Backed Store Extraction
+  status: complete
+  date: 2026-07-06
+  acs_closed: AC-2, AC-5, AC-6, AC-7, AC-8, AC-12, AC-13, AC-15
+  partial_acs: AC-21, AC-23
+  tests_added:
+    - `client/internal/applemail/schema_phase2_test.go`: Sonoma/Sequoia SQLite extractor coverage, stable source-account fallback, Apple-local ID vs RFC `Message-ID`, participant/timestamp/subject mapping, mailbox appearance preservation, default mailbox filtering, unsupported scans with no records/no progress, and systemic permission/locked no-advance behavior.
+  acceptance_switched_on:
+    - AC-2: `TestRealAppleMailAC2UnsupportedLayoutRecovery`
+    - AC-7: `TestRealAppleMailAC7StableSourceAccountFallback`
+    - AC-12: `TestRealAppleMailAC12MailboxAppearancePreservation`
+    - AC-13: `TestRealAppleMailAC13DefaultMailboxScope`
+  verification:
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/applemail -count=1` passed
+    - `GOCACHE=/private/tmp/brian-crm-go-build REAL_APPLE_MAIL_ADAPTER_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestRealAppleMailAC(2UnsupportedLayoutRecovery|7StableSourceAccountFallback|12MailboxAppearancePreservation|13DefaultMailboxScope)$' -count=1` passed
+    - `GOCACHE=/private/tmp/brian-crm-go-build REAL_APPLE_MAIL_ADAPTER_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestRealAppleMailAC(1SupportedLayoutDiscovery|2UnsupportedLayoutRecovery|3RuntimeSchemaSelectionUsesCapabilitiesNotFolderNames|7StableSourceAccountFallback|12MailboxAppearancePreservation|13DefaultMailboxScope|17RootOverrideForFixtures)$' -count=1` passed
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/applemail ./client/tests/acceptance -count=1` passed
+    - Full gated Real Apple Mail sweep: 15/23 top-level AC tests passed, 8 failed, 0 skipped; failures remain in Phase 3/4/5 areas: AC-4, AC-10, AC-11, AC-14, AC-16, AC-18, AC-19, AC-20.
+  notes:
+    - `Adapter.Scan` now selects Sonoma/Sequoia extractors after probe, reads synthetic fixture SQLite metadata read-only into `localmail.AppleMailStore`, preserves every non-excluded mailbox appearance before reader dedupe, filters default mailbox scope, and returns recoverable unsupported/permission/locked scan failures without watermark advancement.
+    - Acceptance fixtures now create real synthetic `Envelope Index.sqlite` files with layout, capability, mailbox, subject, message, and source-failure tables while retaining sidecar and message files for later phases.
 
 ## Soft Flags
 - type: interpretation
@@ -40,5 +61,10 @@
   what: `DiscoverAndScan` returns filename-only fixture records from the selected root so AC-17 can observe override-root selection.
   why: AC-17 asserts selected-root message IDs, but Phase 1 may not implement body/MIME extraction; filename-only IDs prove root selection without parsing message content.
   check: Phase 2/3 should replace this fixture shim with schema-backed metadata and message-file extraction.
+- type: unverified
+  phase: Phase 2
+  what: `TestRealAppleMailAC22BoundedMemoryAndPagination` is top-level green even though adapter chunk planning is still Phase 4.
+  why: The current acceptance assertion allows zero chunks and zero buffered messages, so Phase 2 does not claim AC-22 despite the full gated count marking it pass.
+  check: Phase 4 should add adapter chunk planning and strengthen or satisfy AC-22 with non-empty bounded chunks.
 
 ## Hard Ejects

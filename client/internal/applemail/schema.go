@@ -3,6 +3,7 @@ package applemail
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -11,6 +12,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"salesdeal/client/internal/localmail"
 
@@ -51,7 +53,7 @@ func (SonomaExtractor) ExtractStore(ctx context.Context, request ExtractRequest)
 	if err := ctx.Err(); err != nil {
 		return localmail.AppleMailStore{}, err
 	}
-	return localmail.AppleMailStore{}, ErrNotImplemented
+	return extractSQLiteStore(ctx, request, "macos14-sonoma")
 }
 
 // SequoiaDetector is the scaffold slot for the macOS 15 compatible schema.
@@ -76,7 +78,7 @@ func (SequoiaExtractor) ExtractStore(ctx context.Context, request ExtractRequest
 	if err := ctx.Err(); err != nil {
 		return localmail.AppleMailStore{}, err
 	}
-	return localmail.AppleMailStore{}, ErrNotImplemented
+	return extractSQLiteStore(ctx, request, "macos15-sequoia")
 }
 
 type schemaSpec struct {
@@ -105,6 +107,11 @@ func detectSchema(ctx context.Context, root MailRoot, spec schemaSpec) (SchemaRe
 			return report, nil
 		}
 		missing := missingFixtureCapabilities(spec.required, snapshot.fixtureMissing)
+		if len(snapshot.sqliteTables) > 0 {
+			missing = append(missing, missingSQLiteCapabilities(spec.required, snapshot.sqliteTables)...)
+			sort.Strings(missing)
+			missing = compactStrings(missing)
+		}
 		if len(missing) > 0 {
 			report.MissingColumns = missing
 			report.Diagnostics = []string{"schema missing required capabilities count=" + fmt.Sprint(len(missing))}
@@ -143,7 +150,153 @@ func loadCapabilitySnapshot(ctx context.Context, root MailRoot) (capabilitySnaps
 	if err != nil {
 		return capabilitySnapshot{}, err
 	}
-	return capabilitySnapshot{sqliteTables: tables}, nil
+	layout, missing := readSQLiteFixtureMetadata(ctx, dbPath)
+	return capabilitySnapshot{
+		fixtureLayout:  layout,
+		fixtureMissing: missing,
+		sqliteTables:   tables,
+	}, nil
+}
+
+func extractSQLiteStore(ctx context.Context, request ExtractRequest, layout string) (localmail.AppleMailStore, error) {
+	dbPath, err := envelopeIndexPath(request.Root)
+	if err != nil {
+		return localmail.AppleMailStore{}, err
+	}
+	if markerLayout, ok := readFixtureLayout(dbPath); ok {
+		if markerLayout != layout {
+			return localmail.AppleMailStore{}, localmail.ErrAppleMailUnsupportedStore
+		}
+		return localmail.AppleMailStore{Layout: layout}, nil
+	}
+	db, err := sql.Open("sqlite3", sqliteReadOnlyDSN(dbPath))
+	if err != nil {
+		return localmail.AppleMailStore{}, err
+	}
+	defer db.Close()
+	if err := db.PingContext(ctx); err != nil {
+		return localmail.AppleMailStore{}, err
+	}
+	if kind := readSQLiteSourceFailure(ctx, db); kind != "" {
+		return localmail.AppleMailStore{}, sourceFailureError(kind)
+	}
+
+	store := localmail.AppleMailStore{Layout: layout}
+	store.Mailboxes, err = extractMailboxes(ctx, db)
+	if err != nil {
+		return localmail.AppleMailStore{}, err
+	}
+	store.Messages, err = extractMessages(ctx, db)
+	if err != nil {
+		return localmail.AppleMailStore{}, err
+	}
+	return store, nil
+}
+
+func extractMailboxes(ctx context.Context, db *sql.DB) ([]localmail.AppleMailMailbox, error) {
+	rows, err := db.QueryContext(ctx, `SELECT mailbox_id, role FROM mailboxes ORDER BY mailbox_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	mailboxes := []localmail.AppleMailMailbox{}
+	for rows.Next() {
+		var mailboxID, role sql.NullString
+		if err := rows.Scan(&mailboxID, &role); err != nil {
+			return nil, err
+		}
+		id := strings.TrimSpace(mailboxID.String)
+		if id == "" {
+			continue
+		}
+		mailboxes = append(mailboxes, localmail.AppleMailMailbox{
+			ID:   id,
+			Role: strings.TrimSpace(role.String),
+		})
+	}
+	return mailboxes, rows.Err()
+}
+
+func extractMessages(ctx context.Context, db *sql.DB) ([]localmail.AppleMailRecord, error) {
+	rows, err := db.QueryContext(ctx, `SELECT
+		m.ROWID,
+		m.source_account,
+		m.account_metadata_key,
+		m.mailbox_id,
+		m.source_message_id,
+		m.source_thread_id,
+		m.date_sent,
+		COALESCE(s.subject, ''),
+		m.sender_email,
+		m.sender_name,
+		m.to_addresses_json,
+		m.cc_addresses_json,
+		m.bcc_addresses_json,
+		m.raw_headers_json
+	FROM messages m
+	LEFT JOIN subjects s ON s.ROWID = m.subject_id
+	ORDER BY m.mailbox_id, m.ROWID, m.source_message_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	records := []localmail.AppleMailRecord{}
+	for rows.Next() {
+		var (
+			record             localmail.AppleMailRecord
+			sourceAccount      sql.NullString
+			accountMetadataKey sql.NullString
+			sourceMailbox      sql.NullString
+			sourceMessageID    sql.NullString
+			sourceThreadID     sql.NullString
+			dateSent           sql.NullString
+			subject            sql.NullString
+			senderEmail        sql.NullString
+			senderName         sql.NullString
+			toJSON             sql.NullString
+			ccJSON             sql.NullString
+			bccJSON            sql.NullString
+			headersJSON        sql.NullString
+		)
+		if err := rows.Scan(
+			&record.RowID,
+			&sourceAccount,
+			&accountMetadataKey,
+			&sourceMailbox,
+			&sourceMessageID,
+			&sourceThreadID,
+			&dateSent,
+			&subject,
+			&senderEmail,
+			&senderName,
+			&toJSON,
+			&ccJSON,
+			&bccJSON,
+			&headersJSON,
+		); err != nil {
+			return nil, err
+		}
+		record.SourceAccount = sourceAccountForRecord(sourceAccount.String, accountMetadataKey.String, record.RowID)
+		record.SourceMailbox = strings.TrimSpace(sourceMailbox.String)
+		record.SourceMessageID = sourceMessageIDForRecord(sourceMessageID.String, record.RowID)
+		record.SourceThreadID = strings.TrimSpace(sourceThreadID.String)
+		record.OccurredAt = parseAppleMailTimestamp(dateSent.String)
+		record.Subject = strings.TrimSpace(subject.String)
+		record.From = localmail.Address{
+			Email:       strings.TrimSpace(senderEmail.String),
+			DisplayName: strings.TrimSpace(senderName.String),
+		}
+		record.To = parseAddressListJSON(toJSON.String)
+		record.CC = parseAddressListJSON(ccJSON.String)
+		record.BCC = parseAddressListJSON(bccJSON.String)
+		record.RawHeaders = parseHeaderMapJSON(headersJSON.String)
+		records = append(records, record)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return records, nil
 }
 
 func envelopeIndexPath(root MailRoot) (string, error) {
@@ -200,6 +353,20 @@ func readFixtureMissingCapabilities(root string) map[string]struct{} {
 	return missing
 }
 
+func readSQLiteFixtureMetadata(ctx context.Context, path string) (string, map[string]struct{}) {
+	db, err := sql.Open("sqlite3", sqliteReadOnlyDSN(path))
+	if err != nil {
+		return "", nil
+	}
+	defer db.Close()
+	if err := db.PingContext(ctx); err != nil {
+		return "", nil
+	}
+	layout := firstSQLiteString(ctx, db, `SELECT layout FROM apple_mail_fixture_layout LIMIT 1`)
+	missing := sqliteStringSet(ctx, db, `SELECT capability FROM apple_mail_missing_capabilities`)
+	return layout, missing
+}
+
 func readSQLiteCapabilities(ctx context.Context, path string) (map[string]map[string]struct{}, error) {
 	db, err := sql.Open("sqlite3", sqliteReadOnlyDSN(path))
 	if err != nil {
@@ -254,6 +421,141 @@ func readSQLiteCapabilities(ctx context.Context, path string) (map[string]map[st
 	return tables, nil
 }
 
+func firstSQLiteString(ctx context.Context, db *sql.DB, query string) string {
+	var value sql.NullString
+	if err := db.QueryRowContext(ctx, query).Scan(&value); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(value.String)
+}
+
+func sqliteStringSet(ctx context.Context, db *sql.DB, query string) map[string]struct{} {
+	rows, err := db.QueryContext(ctx, query)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	values := map[string]struct{}{}
+	for rows.Next() {
+		var value sql.NullString
+		if err := rows.Scan(&value); err != nil {
+			return nil
+		}
+		if trimmed := strings.TrimSpace(value.String); trimmed != "" {
+			values[trimmed] = struct{}{}
+		}
+	}
+	if len(values) == 0 || rows.Err() != nil {
+		return nil
+	}
+	return values
+}
+
+func readSQLiteSourceFailure(ctx context.Context, db *sql.DB) string {
+	kind := firstSQLiteString(ctx, db, `SELECT kind FROM apple_mail_source_failures LIMIT 1`)
+	switch kind {
+	case localmail.AppleMailStatusPermissionDenied, localmail.AppleMailStatusLockedOrBusy, localmail.AppleMailStatusUnsupportedStore:
+		return kind
+	default:
+		return ""
+	}
+}
+
+func sourceFailureError(kind string) error {
+	switch kind {
+	case localmail.AppleMailStatusPermissionDenied:
+		return localmail.ErrAppleMailPermissionDenied
+	case localmail.AppleMailStatusLockedOrBusy:
+		return localmail.ErrAppleMailLockedOrBusy
+	case localmail.AppleMailStatusUnsupportedStore:
+		return localmail.ErrAppleMailUnsupportedStore
+	default:
+		return localmail.ErrAppleMailUnsupportedStore
+	}
+}
+
+func sourceAccountForRecord(sourceAccount, metadataKey string, rowID int64) string {
+	if trimmed := strings.TrimSpace(sourceAccount); trimmed != "" {
+		return trimmed
+	}
+	if trimmed := strings.TrimSpace(metadataKey); trimmed != "" {
+		return "account:" + trimmed
+	}
+	if rowID != 0 {
+		return fmt.Sprintf("account:row:%d", rowID)
+	}
+	return "account:unknown"
+}
+
+func sourceMessageIDForRecord(sourceMessageID string, rowID int64) string {
+	if trimmed := strings.TrimSpace(sourceMessageID); trimmed != "" {
+		return trimmed
+	}
+	if rowID != 0 {
+		return fmt.Sprintf("row:%d", rowID)
+	}
+	return "unknown"
+}
+
+func parseAppleMailTimestamp(value string) time.Time {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return time.Time{}
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		parsed, err := time.Parse(layout, trimmed)
+		if err == nil {
+			return parsed.UTC()
+		}
+	}
+	return time.Time{}
+}
+
+func parseAddressListJSON(value string) []localmail.Address {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var addresses []localmail.Address
+	if err := json.Unmarshal([]byte(trimmed), &addresses); err != nil {
+		return nil
+	}
+	out := make([]localmail.Address, 0, len(addresses))
+	for _, address := range addresses {
+		address.Email = strings.TrimSpace(address.Email)
+		address.DisplayName = strings.TrimSpace(address.DisplayName)
+		if address.Email == "" && address.DisplayName == "" {
+			continue
+		}
+		out = append(out, address)
+	}
+	return out
+}
+
+func parseHeaderMapJSON(value string) map[string]string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var headers map[string]string
+	if err := json.Unmarshal([]byte(trimmed), &headers); err != nil {
+		return nil
+	}
+	out := make(map[string]string, len(headers))
+	for key, value := range headers {
+		key = strings.TrimSpace(key)
+		value = strings.TrimSpace(value)
+		if key == "" || value == "" {
+			continue
+		}
+		out[key] = value
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func sqliteReadOnlyDSN(path string) string {
 	u := url.URL{Scheme: "file", Path: path}
 	values := url.Values{}
@@ -299,9 +601,34 @@ func missingSQLiteCapabilities(required []string, tables map[string]map[string]s
 	return out
 }
 
+func compactStrings(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	out := values[:0]
+	var previous string
+	for _, value := range values {
+		if value == previous {
+			continue
+		}
+		out = append(out, value)
+		previous = value
+	}
+	return out
+}
+
 func classifySourceFailure(err error) string {
 	if err == nil {
 		return ""
+	}
+	if errors.Is(err, localmail.ErrAppleMailPermissionDenied) {
+		return localmail.AppleMailStatusPermissionDenied
+	}
+	if errors.Is(err, localmail.ErrAppleMailLockedOrBusy) {
+		return localmail.AppleMailStatusLockedOrBusy
+	}
+	if errors.Is(err, localmail.ErrAppleMailUnsupportedStore) {
+		return localmail.AppleMailStatusUnsupportedStore
 	}
 	if errors.Is(err, os.ErrPermission) {
 		return localmail.AppleMailStatusPermissionDenied
