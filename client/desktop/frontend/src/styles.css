@@ -1,0 +1,173 @@
+:root {
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #1b2733;
+  background: #f4f6f8;
+}
+
+body {
+  margin: 0;
+}
+
+.utility-shell {
+  box-sizing: border-box;
+  display: grid;
+  gap: 10px;
+  max-width: 760px;
+  min-height: 100vh;
+  padding: 16px;
+}
+
+.compact-utility-grid {
+  grid-template-columns: minmax(0, 1fr) minmax(220px, 0.72fr);
+  grid-template-areas:
+    "header header"
+    "connection access"
+    "connection sync"
+    "diagnostics diagnostics"
+    "footer footer";
+  align-content: start;
+}
+
+.shell-header {
+  grid-area: header;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 4px;
+}
+
+h1,
+h2,
+p {
+  margin: 0;
+}
+
+h1 {
+  font-size: 1.2rem;
+  font-weight: 700;
+}
+
+h2 {
+  font-size: 0.88rem;
+}
+
+.status-strip,
+.button-row,
+.field-row,
+footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.status-strip {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  font-size: 0.78rem;
+}
+
+.status-strip span,
+footer span {
+  border: 1px solid #cbd5df;
+  border-radius: 6px;
+  padding: 4px 7px;
+  background: #ffffff;
+}
+
+.panel {
+  display: grid;
+  gap: 9px;
+  border: 1px solid #d5dbe3;
+  border-radius: 8px;
+  padding: 12px;
+  background: #ffffff;
+}
+
+.connection-panel {
+  grid-area: connection;
+}
+
+.access-panel {
+  grid-area: access;
+}
+
+.sync-panel {
+  grid-area: sync;
+}
+
+.diagnostics-panel {
+  grid-area: diagnostics;
+}
+
+.field-row {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr) auto;
+}
+
+label,
+.status-text,
+.diagnostics-panel p,
+footer {
+  font-size: 0.86rem;
+}
+
+input {
+  min-width: 0;
+  border: 1px solid #b8c2cc;
+  border-radius: 6px;
+  padding: 7px 8px;
+  font: inherit;
+}
+
+button {
+  border: 1px solid #7d8b99;
+  border-radius: 6px;
+  padding: 7px 9px;
+  background: #eef3f7;
+  color: #162331;
+  font: inherit;
+  font-size: 0.84rem;
+}
+
+button:disabled {
+  color: #6b7480;
+  background: #e2e7ec;
+}
+
+.recoverable {
+  color: #8a3f08;
+}
+
+footer {
+  grid-area: footer;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 680px) {
+  .compact-utility-grid {
+    grid-template-columns: 1fr;
+    grid-template-areas:
+      "header"
+      "connection"
+      "access"
+      "sync"
+      "diagnostics"
+      "footer";
+  }
+
+  .shell-header,
+  .button-row,
+  .field-row {
+    align-items: stretch;
+  }
+
+  .shell-header,
+  .button-row {
+    flex-direction: column;
+  }
+
+  .field-row {
+    grid-template-columns: 1fr;
+  }
+}
