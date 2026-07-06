@@ -76,51 +76,51 @@ func runInProcessScenario(ctx context.Context, scenario Scenario, desktopRoot st
 
 	switch scenario.Action {
 	case ActionUtilityAction:
-		if err := runUtilityAction(ctx, app, scenario.UtilityAction, &outcome); err != nil {
+		if err := runUtilityAction(app, scenario.UtilityAction, &outcome); err != nil {
 			recordScenarioError(&outcome, err)
 		}
 	case ActionManualSync:
-		result, err := app.ManualSync(ctx)
+		result, err := app.ManualSync()
 		if err != nil {
 			recordScenarioError(&outcome, err)
 		}
 		applyManualSyncResult(&outcome, result)
 	case ActionFailureStartup:
-		shell, shellErr := app.Startup(ctx)
+		shell, shellErr := app.Startup()
 		applyShellViewModel(&outcome, shell)
 		if shellErr != nil {
 			recordScenarioError(&outcome, shellErr)
 		}
-		access, accessErr := app.CheckAccess(ctx)
+		access, accessErr := app.CheckAccess()
 		applyAccessViewModel(&outcome, access)
 		if accessErr != nil {
 			recordScenarioError(&outcome, accessErr)
 		}
-		result, err := app.ManualSync(ctx)
+		result, err := app.ManualSync()
 		if err != nil {
 			recordScenarioError(&outcome, err)
 		}
 		applyManualSyncResult(&outcome, result)
 	case ActionDiagnostics:
 		if scenario.SubmittedPairingCode != "" {
-			shell, err := app.PairDevice(ctx, scenario.SubmittedPairingCode)
+			shell, err := app.PairDevice(scenario.SubmittedPairingCode)
 			applyShellViewModel(&outcome, shell)
 			if err != nil {
 				recordScenarioError(&outcome, err)
 			}
 		} else {
-			shell, err := app.Startup(ctx)
+			shell, err := app.Startup()
 			applyShellViewModel(&outcome, shell)
 			if err != nil {
 				recordScenarioError(&outcome, err)
 			}
 		}
-		access, accessErr := app.CheckAccess(ctx)
+		access, accessErr := app.CheckAccess()
 		applyAccessViewModel(&outcome, access)
 		if accessErr != nil {
 			recordScenarioError(&outcome, accessErr)
 		}
-		diagnostics, diagErr := app.CopyDiagnostics(ctx)
+		diagnostics, diagErr := app.CopyDiagnostics()
 		if diagnostics != "" {
 			appendDiagnostic(&outcome, diagnostics)
 		}
@@ -128,17 +128,17 @@ func runInProcessScenario(ctx context.Context, scenario Scenario, desktopRoot st
 			recordScenarioError(&outcome, diagErr)
 		}
 	default:
-		shell, shellErr := app.Startup(ctx)
+		shell, shellErr := app.Startup()
 		applyShellViewModel(&outcome, shell)
 		if shellErr != nil {
 			recordScenarioError(&outcome, shellErr)
 		}
-		access, accessErr := app.CheckAccess(ctx)
+		access, accessErr := app.CheckAccess()
 		applyAccessViewModel(&outcome, access)
 		if accessErr != nil {
 			recordScenarioError(&outcome, accessErr)
 		}
-		result, err := app.ManualSync(ctx)
+		result, err := app.ManualSync()
 		if err != nil {
 			recordScenarioError(&outcome, err)
 		}
@@ -187,42 +187,42 @@ func boundAppForScenario(ctx context.Context, scenario Scenario, recorder *scena
 	})
 }
 
-func runUtilityAction(ctx context.Context, app *BoundApp, action string, outcome *Outcome) error {
+func runUtilityAction(app *BoundApp, action string, outcome *Outcome) error {
 	switch action {
 	case "save_api_url":
-		shell, err := app.SaveAPIURL(ctx, "https://api.example.test")
+		shell, err := app.SaveAPIURL("https://api.example.test")
 		applyShellViewModel(outcome, shell)
 		return err
 	case "pair_device":
-		shell, err := app.PairDevice(ctx, "PAIR-ACCEPTANCE")
+		shell, err := app.PairDevice("PAIR-ACCEPTANCE")
 		applyShellViewModel(outcome, shell)
 		return err
 	case "check_connection":
-		shell, err := app.CheckConnection(ctx)
+		shell, err := app.CheckConnection()
 		applyShellViewModel(outcome, shell)
 		return err
 	case "start_background_sync":
-		shell, err := app.StartBackgroundSync(ctx)
+		shell, err := app.StartBackgroundSync()
 		applyShellViewModel(outcome, shell)
 		return err
 	case "stop_background_sync":
-		shell, err := app.StopBackgroundSync(ctx)
+		shell, err := app.StopBackgroundSync()
 		applyShellViewModel(outcome, shell)
 		return err
 	case "check_access":
-		access, err := app.CheckAccess(ctx)
+		access, err := app.CheckAccess()
 		applyAccessViewModel(outcome, access)
 		return err
 	case "open_full_disk_access_settings":
-		access, err := app.OpenFullDiskAccessSettings(ctx)
+		access, err := app.OpenFullDiskAccessSettings()
 		applyAccessViewModel(outcome, access)
 		return err
 	case "copy_diagnostics":
-		diagnostics, err := app.CopyDiagnostics(ctx)
+		diagnostics, err := app.CopyDiagnostics()
 		appendDiagnostic(outcome, diagnostics)
 		return err
 	case "disconnect":
-		shell, err := app.Disconnect(ctx)
+		shell, err := app.Disconnect()
 		applyShellViewModel(outcome, shell)
 		return err
 	default:

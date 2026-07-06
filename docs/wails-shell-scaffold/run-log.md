@@ -106,6 +106,24 @@
     - `GOCACHE=/private/tmp/brian-crm-go-build WAILS_SHELL_SCAFFOLD_ACCEPTANCE=1 go test ./client/tests/acceptance -run WailsShell`: passing.
     - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/...`: passing.
     - `cd client/desktop && wails build`: not run after the preflight identified the installed Wails CLI as incompatible; earlier direct execution attempted to downgrade `client/go.mod` and then failed with `panic: unsupported version: 2` from the Wails CLI's `golang.org/x/tools` importer.
+- Phase 5 correction - Wails binding runtime verification: COMPLETE
+  - Changed Wails-exposed `BoundApp` methods to stop exposing `context.Context` to JavaScript. `Startup`, `CheckConnection`, `StartBackgroundSync`, `StopBackgroundSync`, `CheckAccess`, `OpenFullDiskAccessSettings`, `CopyDiagnostics`, `Disconnect`, and `ManualSync` now take no public arguments; `SaveAPIURL(rawURL string)` and `PairDevice(code string)` take only real user input.
+  - Preserved presenter delegation, recoverable state projection, Manual Sync placeholder behavior, and binding/frontend redaction by continuing to pass `context.Background()` through the internal presenter helpers.
+  - Updated binding tests and the scenario runner to call the corrected public Wails API, and added a reflection regression test that fails if public Wails methods expose `context.Context` arguments again.
+  - Regenerated Wails bindings with `go run github.com/wailsapp/wails/v2/cmd/wails@v2.13.0 build`; generated `BoundApp.js`/`BoundApp.d.ts` now call no-argument methods except `SaveAPIURL(arg1)` and `PairDevice(arg1)`.
+  - Retained Wails/go tooling module tidy output from the matching CLI run, including the client module directive update to `go 1.25.0` and removal of stale `v2.7.1`/`testify v1.10.0` sums.
+  - Moved the Vite dev server from port `34115` to `34116` so plain `wails dev` can use Wails' default dev server port while proxying to the external frontend server.
+  - AC-1 and AC-2 are now verified by matching Wails CLI manual evidence: `wails build` produced `client/desktop/build/bin/Local Sync Utility.app/...`, and bounded `wails dev` generated bindings, compiled, packaged, served assets, and ran without the previous binding argument errors.
+  - The acceptance harness still skips AC-1 and AC-2 when using the installed global `wails v2.7.1`; matching CLI evidence is recorded separately from that global-CLI prerequisite skip.
+  - Verification:
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/wailsshell`: passing.
+    - `npm run test` in `client/desktop/frontend`: passing.
+    - `npm run build` in `client/desktop/frontend`: passing.
+    - `go run github.com/wailsapp/wails/v2/cmd/wails@v2.13.0 build` in `client/desktop`: passing; produced the macOS app bundle.
+    - Bounded `go run github.com/wailsapp/wails/v2/cmd/wails@v2.13.0 dev` in `client/desktop`: generated bindings, compiled, packaged, served assets from `http://localhost:34116`, used Wails dev server `http://localhost:34115`, and showed no `received 0 arguments ... expected 1` binding errors before clean Ctrl-C shutdown.
+    - `GOCACHE=/private/tmp/brian-crm-go-build WAILS_SHELL_SCAFFOLD_ACCEPTANCE=1 go test ./client/tests/acceptance -run WailsShell`: passing.
+    - `GOCACHE=/private/tmp/brian-crm-go-build WAILS_SHELL_SCAFFOLD_ACCEPTANCE=1 go test -v ./client/tests/acceptance -run 'TestWailsShellAC[12]'`: passing with AC-1 and AC-2 skipped by the installed global Wails CLI prerequisite gate.
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/...`: passing.
 
 ## Soft flags
 
@@ -134,9 +152,24 @@
 ### Remaining
 - type: unverified
   phase: Phase 5 correction
-  what: AC-1 and AC-2 real Wails CLI verification remains unverified with the installed Wails CLI.
-  why: `/Users/danielwood/go/bin/wails` reports `v2.7.1`, older than project module `github.com/wailsapp/wails/v2 v2.13.0`; direct execution attempted to rewrite `client/go.mod` to `v2.7.1` and then failed against Go `1.26.4` with `panic: unsupported version: 2`.
-  check: Install/update the Wails CLI to a version compatible with the project Wails module, then rerun `GOCACHE=/private/tmp/brian-crm-go-build WAILS_SHELL_SCAFFOLD_ACCEPTANCE=1 go test -v ./client/tests/acceptance -run 'TestWailsShellAC[12]'`.
+  what: AC-1 and AC-2 acceptance harness execution still skips when it uses the installed global Wails CLI.
+  why: `/Users/danielwood/go/bin/wails` reports `v2.7.1`, older than project module `github.com/wailsapp/wails/v2 v2.13.0`; matching CLI manual verification with `go run github.com/wailsapp/wails/v2/cmd/wails@v2.13.0` now passes separately.
+  check: Install/update the global Wails CLI or teach the acceptance harness to invoke the matching module CLI when automated AC-1/AC-2 execution is required.
+- type: interface-fix
+  phase: Phase 5 correction - Wails binding runtime verification
+  what: Public Wails-bound `BoundApp` methods no longer take `context.Context`; only `SaveAPIURL` and `PairDevice` take string input.
+  why: Wails v2 JavaScript bindings pass only explicit user arguments, and runtime generation showed zero-argument calls for startup/access/manual sync methods.
+  check: Review `TestBoundAppWailsPublicMethodsDoNotExposeContextArguments` and generated `client/desktop/frontend/wailsjs/go/wailsshell/BoundApp.d.ts`.
+- type: interpretation
+  phase: Phase 5 correction - Wails binding runtime verification
+  what: `InspectDesktopFrontend` skips generated `wailsjs/runtime` files while still inspecting app source and generated `wailsjs/go` app bindings.
+  why: The third-party Wails runtime includes API names such as `LogInfo`, which falsely match the scaffold's forbidden `login` term but are not CRM/auth UI surface.
+  check: Confirm future frontend app code remains under `src` or generated app bindings under `wailsjs/go` so the source inspection still covers product UI references.
+- type: interpretation
+  phase: Phase 5 correction - Wails binding runtime verification
+  what: Vite dev server moved from port `34115` to `34116`, and `wails.json` points `frontend:dev:serverUrl` to `http://localhost:34116`.
+  why: Plain `wails dev` uses Wails' dev server on `34115`; sharing that port with Vite caused a bind error even after bindings compiled.
+  check: Keep the ports distinct if the Wails dev server default changes.
 
 ## Hard ejects
 

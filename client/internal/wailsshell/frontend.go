@@ -66,6 +66,13 @@ func InspectDesktopFrontend(root string) (FrontendInspection, error) {
 			return walkErr
 		}
 		if entry.IsDir() {
+			relativeDir, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			if filepath.ToSlash(relativeDir) == "wailsjs/runtime" {
+				return filepath.SkipDir
+			}
 			switch entry.Name() {
 			case "node_modules", "dist", "build", ".vite", ".wails":
 				return filepath.SkipDir

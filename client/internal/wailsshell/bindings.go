@@ -64,81 +64,81 @@ func NewBoundApp(options BindingOptions) (*BoundApp, error) {
 }
 
 // Startup renders the initial compact local sync utility state.
-func (a *BoundApp) Startup(ctx context.Context) (appui.ShellViewModel, error) {
-	return a.withShellPresenter(ctx, "startup", "appui.Presenter.Render", nil, func(ctx context.Context, presenter ShellPresenter) (appui.ShellViewModel, error) {
+func (a *BoundApp) Startup() (appui.ShellViewModel, error) {
+	return a.withShellPresenter(context.Background(), "startup", "appui.Presenter.Render", nil, func(ctx context.Context, presenter ShellPresenter) (appui.ShellViewModel, error) {
 		return presenter.Render(ctx)
 	})
 }
 
 // SaveAPIURL delegates cloud API URL persistence to the shell presenter.
-func (a *BoundApp) SaveAPIURL(ctx context.Context, rawURL string) (appui.ShellViewModel, error) {
-	return a.withShellPresenter(ctx, "save_api_url", "appui.Presenter.SaveAPIURL", nil, func(ctx context.Context, presenter ShellPresenter) (appui.ShellViewModel, error) {
+func (a *BoundApp) SaveAPIURL(rawURL string) (appui.ShellViewModel, error) {
+	return a.withShellPresenter(context.Background(), "save_api_url", "appui.Presenter.SaveAPIURL", nil, func(ctx context.Context, presenter ShellPresenter) (appui.ShellViewModel, error) {
 		return presenter.SaveAPIURL(ctx, rawURL)
 	})
 }
 
 // PairDevice delegates pairing-code exchange to the shell presenter.
-func (a *BoundApp) PairDevice(ctx context.Context, code string) (appui.ShellViewModel, error) {
-	return a.withShellPresenter(ctx, "pair_device", "appui.Presenter.PairDevice", []string{code}, func(ctx context.Context, presenter ShellPresenter) (appui.ShellViewModel, error) {
+func (a *BoundApp) PairDevice(code string) (appui.ShellViewModel, error) {
+	return a.withShellPresenter(context.Background(), "pair_device", "appui.Presenter.PairDevice", []string{code}, func(ctx context.Context, presenter ShellPresenter) (appui.ShellViewModel, error) {
 		return presenter.PairDevice(ctx, code)
 	})
 }
 
 // CheckConnection delegates cloud connection checking to the shell presenter.
-func (a *BoundApp) CheckConnection(ctx context.Context) (appui.ShellViewModel, error) {
-	return a.withShellPresenter(ctx, "check_connection", "appui.Presenter.CheckConnection", nil, func(ctx context.Context, presenter ShellPresenter) (appui.ShellViewModel, error) {
+func (a *BoundApp) CheckConnection() (appui.ShellViewModel, error) {
+	return a.withShellPresenter(context.Background(), "check_connection", "appui.Presenter.CheckConnection", nil, func(ctx context.Context, presenter ShellPresenter) (appui.ShellViewModel, error) {
 		return presenter.CheckConnection(ctx)
 	})
 }
 
 // StartBackgroundSync delegates background preference enablement.
-func (a *BoundApp) StartBackgroundSync(ctx context.Context) (appui.ShellViewModel, error) {
-	return a.withShellPresenter(ctx, "start_background_sync", "appui.Presenter.StartBackgroundSync", nil, func(ctx context.Context, presenter ShellPresenter) (appui.ShellViewModel, error) {
+func (a *BoundApp) StartBackgroundSync() (appui.ShellViewModel, error) {
+	return a.withShellPresenter(context.Background(), "start_background_sync", "appui.Presenter.StartBackgroundSync", nil, func(ctx context.Context, presenter ShellPresenter) (appui.ShellViewModel, error) {
 		return presenter.StartBackgroundSync(ctx)
 	})
 }
 
 // StopBackgroundSync delegates background preference pausing.
-func (a *BoundApp) StopBackgroundSync(ctx context.Context) (appui.ShellViewModel, error) {
-	return a.withShellPresenter(ctx, "stop_background_sync", "appui.Presenter.StopBackgroundSync", nil, func(ctx context.Context, presenter ShellPresenter) (appui.ShellViewModel, error) {
+func (a *BoundApp) StopBackgroundSync() (appui.ShellViewModel, error) {
+	return a.withShellPresenter(context.Background(), "stop_background_sync", "appui.Presenter.StopBackgroundSync", nil, func(ctx context.Context, presenter ShellPresenter) (appui.ShellViewModel, error) {
 		return presenter.StopBackgroundSync(ctx)
 	})
 }
 
 // CheckAccess delegates source-access checks to the access presenter.
-func (a *BoundApp) CheckAccess(ctx context.Context) (appui.AccessChecklistViewModel, error) {
-	return a.withAccessPresenter(ctx, "check_access", "appui.AccessPresenter.CheckAccess", nil, func(ctx context.Context, presenter AccessPresenter) (appui.AccessChecklistViewModel, error) {
+func (a *BoundApp) CheckAccess() (appui.AccessChecklistViewModel, error) {
+	return a.withAccessPresenter(context.Background(), "check_access", "appui.AccessPresenter.CheckAccess", nil, func(ctx context.Context, presenter AccessPresenter) (appui.AccessChecklistViewModel, error) {
 		return presenter.CheckAccess(ctx)
 	})
 }
 
 // OpenFullDiskAccessSettings delegates recovery guidance to the access presenter.
-func (a *BoundApp) OpenFullDiskAccessSettings(ctx context.Context) (appui.AccessChecklistViewModel, error) {
-	return a.withAccessPresenter(ctx, "open_full_disk_access_settings", "appui.AccessPresenter.OpenFullDiskAccessSettings", nil, func(ctx context.Context, presenter AccessPresenter) (appui.AccessChecklistViewModel, error) {
+func (a *BoundApp) OpenFullDiskAccessSettings() (appui.AccessChecklistViewModel, error) {
+	return a.withAccessPresenter(context.Background(), "open_full_disk_access_settings", "appui.AccessPresenter.OpenFullDiskAccessSettings", nil, func(ctx context.Context, presenter AccessPresenter) (appui.AccessChecklistViewModel, error) {
 		return presenter.OpenFullDiskAccessSettings(ctx)
 	})
 }
 
 // CopyDiagnostics returns sanitized diagnostics suitable for clipboard copy.
-func (a *BoundApp) CopyDiagnostics(ctx context.Context) (string, error) {
+func (a *BoundApp) CopyDiagnostics() (string, error) {
 	presenter, err := a.access()
 	if err != nil {
 		return "", sanitizeBindingError(err, nil)
 	}
 	a.recordPresenterDelegation("copy_diagnostics", "appui.Presenter.Diagnostics")
-	diagnostics, err := presenter.CopyAccessDiagnostics(defaultContext(ctx))
+	diagnostics, err := presenter.CopyAccessDiagnostics(context.Background())
 	return redactBindingText(diagnostics, nil), sanitizeBindingError(err, nil)
 }
 
 // Disconnect delegates device disconnect to the shell presenter.
-func (a *BoundApp) Disconnect(ctx context.Context) (appui.ShellViewModel, error) {
-	return a.withShellPresenter(ctx, "disconnect", "appui.Presenter.Disconnect", nil, func(ctx context.Context, presenter ShellPresenter) (appui.ShellViewModel, error) {
+func (a *BoundApp) Disconnect() (appui.ShellViewModel, error) {
+	return a.withShellPresenter(context.Background(), "disconnect", "appui.Presenter.Disconnect", nil, func(ctx context.Context, presenter ShellPresenter) (appui.ShellViewModel, error) {
 		return presenter.Disconnect(ctx)
 	})
 }
 
 // ManualSync returns a visible non-executing scaffold result.
-func (a *BoundApp) ManualSync(ctx context.Context) (ManualSyncResult, error) {
+func (a *BoundApp) ManualSync() (ManualSyncResult, error) {
 	return ManualSyncResult{Visible: true, Placeholder: true}, nil
 }
 

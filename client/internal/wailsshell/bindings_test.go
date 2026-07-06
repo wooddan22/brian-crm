@@ -3,6 +3,7 @@ package wailsshell
 import (
 	"context"
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -17,15 +18,15 @@ import (
 func TestBoundAppPresenterActionsDelegate(t *testing.T) {
 	tests := []struct {
 		name           string
-		run            func(context.Context, *BoundApp) error
+		run            func(*BoundApp) error
 		wantShellCall  string
 		wantAccessCall string
 		wantDelegation string
 	}{
 		{
 			name: "startup",
-			run: func(ctx context.Context, app *BoundApp) error {
-				_, err := app.Startup(ctx)
+			run: func(app *BoundApp) error {
+				_, err := app.Startup()
 				return err
 			},
 			wantShellCall:  "render",
@@ -33,8 +34,8 @@ func TestBoundAppPresenterActionsDelegate(t *testing.T) {
 		},
 		{
 			name: "save api url",
-			run: func(ctx context.Context, app *BoundApp) error {
-				_, err := app.SaveAPIURL(ctx, "https://crm.example.test")
+			run: func(app *BoundApp) error {
+				_, err := app.SaveAPIURL("https://crm.example.test")
 				return err
 			},
 			wantShellCall:  "save:https://crm.example.test",
@@ -42,8 +43,8 @@ func TestBoundAppPresenterActionsDelegate(t *testing.T) {
 		},
 		{
 			name: "pair device",
-			run: func(ctx context.Context, app *BoundApp) error {
-				_, err := app.PairDevice(ctx, "PAIR-123456")
+			run: func(app *BoundApp) error {
+				_, err := app.PairDevice("PAIR-123456")
 				return err
 			},
 			wantShellCall:  "pair:PAIR-123456",
@@ -51,8 +52,8 @@ func TestBoundAppPresenterActionsDelegate(t *testing.T) {
 		},
 		{
 			name: "check connection",
-			run: func(ctx context.Context, app *BoundApp) error {
-				_, err := app.CheckConnection(ctx)
+			run: func(app *BoundApp) error {
+				_, err := app.CheckConnection()
 				return err
 			},
 			wantShellCall:  "check",
@@ -60,8 +61,8 @@ func TestBoundAppPresenterActionsDelegate(t *testing.T) {
 		},
 		{
 			name: "start background sync",
-			run: func(ctx context.Context, app *BoundApp) error {
-				_, err := app.StartBackgroundSync(ctx)
+			run: func(app *BoundApp) error {
+				_, err := app.StartBackgroundSync()
 				return err
 			},
 			wantShellCall:  "start",
@@ -69,8 +70,8 @@ func TestBoundAppPresenterActionsDelegate(t *testing.T) {
 		},
 		{
 			name: "stop background sync",
-			run: func(ctx context.Context, app *BoundApp) error {
-				_, err := app.StopBackgroundSync(ctx)
+			run: func(app *BoundApp) error {
+				_, err := app.StopBackgroundSync()
 				return err
 			},
 			wantShellCall:  "stop",
@@ -78,8 +79,8 @@ func TestBoundAppPresenterActionsDelegate(t *testing.T) {
 		},
 		{
 			name: "check access",
-			run: func(ctx context.Context, app *BoundApp) error {
-				_, err := app.CheckAccess(ctx)
+			run: func(app *BoundApp) error {
+				_, err := app.CheckAccess()
 				return err
 			},
 			wantAccessCall: "check",
@@ -87,8 +88,8 @@ func TestBoundAppPresenterActionsDelegate(t *testing.T) {
 		},
 		{
 			name: "open full disk access settings",
-			run: func(ctx context.Context, app *BoundApp) error {
-				_, err := app.OpenFullDiskAccessSettings(ctx)
+			run: func(app *BoundApp) error {
+				_, err := app.OpenFullDiskAccessSettings()
 				return err
 			},
 			wantAccessCall: "settings",
@@ -96,8 +97,8 @@ func TestBoundAppPresenterActionsDelegate(t *testing.T) {
 		},
 		{
 			name: "copy diagnostics",
-			run: func(ctx context.Context, app *BoundApp) error {
-				_, err := app.CopyDiagnostics(ctx)
+			run: func(app *BoundApp) error {
+				_, err := app.CopyDiagnostics()
 				return err
 			},
 			wantAccessCall: "diagnostics",
@@ -105,8 +106,8 @@ func TestBoundAppPresenterActionsDelegate(t *testing.T) {
 		},
 		{
 			name: "disconnect",
-			run: func(ctx context.Context, app *BoundApp) error {
-				_, err := app.Disconnect(ctx)
+			run: func(app *BoundApp) error {
+				_, err := app.Disconnect()
 				return err
 			},
 			wantShellCall:  "disconnect",
@@ -128,7 +129,7 @@ func TestBoundAppPresenterActionsDelegate(t *testing.T) {
 				t.Fatalf("NewBoundApp() error = %v", err)
 			}
 
-			if err := tt.run(context.Background(), app); err != nil {
+			if err := tt.run(app); err != nil {
 				t.Fatalf("bound action error = %v", err)
 			}
 
@@ -148,6 +149,50 @@ func TestBoundAppPresenterActionsDelegate(t *testing.T) {
 	}
 }
 
+func TestBoundAppWailsPublicMethodsDoNotExposeContextArguments(t *testing.T) {
+	stringType := reflect.TypeOf("")
+	tests := []struct {
+		method string
+		args   []reflect.Type
+	}{
+		{method: "Startup"},
+		{method: "SaveAPIURL", args: []reflect.Type{stringType}},
+		{method: "PairDevice", args: []reflect.Type{stringType}},
+		{method: "CheckConnection"},
+		{method: "StartBackgroundSync"},
+		{method: "StopBackgroundSync"},
+		{method: "CheckAccess"},
+		{method: "OpenFullDiskAccessSettings"},
+		{method: "CopyDiagnostics"},
+		{method: "Disconnect"},
+		{method: "ManualSync"},
+	}
+
+	boundType := reflect.TypeOf((*BoundApp)(nil))
+	contextType := reflect.TypeOf((*context.Context)(nil)).Elem()
+	for _, tt := range tests {
+		t.Run(tt.method, func(t *testing.T) {
+			method, ok := boundType.MethodByName(tt.method)
+			if !ok {
+				t.Fatalf("method %q is missing", tt.method)
+			}
+			gotArgs := method.Type.NumIn() - 1
+			if gotArgs != len(tt.args) {
+				t.Fatalf("%s has %d Wails arguments, want %d", tt.method, gotArgs, len(tt.args))
+			}
+			for i, want := range tt.args {
+				got := method.Type.In(i + 1)
+				if got == contextType {
+					t.Fatalf("%s argument %d exposes context.Context to Wails", tt.method, i)
+				}
+				if got != want {
+					t.Fatalf("%s argument %d = %v, want %v", tt.method, i, got, want)
+				}
+			}
+		})
+	}
+}
+
 func TestBoundAppManualSyncIsNonExecutingPlaceholder(t *testing.T) {
 	observer := &recordingBindingObserver{}
 	app, err := NewBoundApp(BindingOptions{
@@ -159,7 +204,7 @@ func TestBoundAppManualSyncIsNonExecutingPlaceholder(t *testing.T) {
 		t.Fatalf("NewBoundApp() error = %v", err)
 	}
 
-	result, err := app.ManualSync(context.Background())
+	result, err := app.ManualSync()
 	if err != nil {
 		t.Fatalf("ManualSync() error = %v", err)
 	}
@@ -181,7 +226,7 @@ func TestBoundAppNilPresentersReturnRecoverableModels(t *testing.T) {
 		t.Fatalf("NewBoundApp() error = %v", err)
 	}
 
-	shell, err := app.Startup(context.Background())
+	shell, err := app.Startup()
 	if err == nil {
 		t.Fatalf("Startup() error = nil, want recoverable unavailable error")
 	}
@@ -189,7 +234,7 @@ func TestBoundAppNilPresentersReturnRecoverableModels(t *testing.T) {
 		t.Fatalf("Startup() state = %q, want recoverable failure", shell.Diagnostics.ConnectionState)
 	}
 
-	access, err := app.CheckAccess(context.Background())
+	access, err := app.CheckAccess()
 	if err == nil {
 		t.Fatalf("CheckAccess() error = nil, want recoverable unavailable error")
 	}
@@ -214,7 +259,7 @@ func TestBoundAppFailingPresentersReturnSanitizedRecoverableModels(t *testing.T)
 		t.Fatalf("NewBoundApp() error = %v", err)
 	}
 
-	shell, shellErr := app.PairDevice(context.Background(), "PAIR-123456")
+	shell, shellErr := app.PairDevice("PAIR-123456")
 	if shellErr == nil {
 		t.Fatalf("PairDevice() error = nil, want sanitized recoverable error")
 	}
@@ -224,7 +269,7 @@ func TestBoundAppFailingPresentersReturnSanitizedRecoverableModels(t *testing.T)
 	}
 	assertNoBindingLeak(t, strings.Join(shellSurface(shell), "\n"), "raw-device-token", "PAIR-123456")
 
-	access, accessErr := app.CheckAccess(context.Background())
+	access, accessErr := app.CheckAccess()
 	if accessErr == nil {
 		t.Fatalf("CheckAccess() error = nil, want sanitized recoverable error")
 	}
@@ -260,19 +305,19 @@ func TestBoundAppResultsRedactSubmittedPairingCodesAndRawTokens(t *testing.T) {
 		t.Fatalf("NewBoundApp() error = %v", err)
 	}
 
-	shell, err := app.PairDevice(context.Background(), "PAIR-123456")
+	shell, err := app.PairDevice("PAIR-123456")
 	if err != nil {
 		t.Fatalf("PairDevice() error = %v", err)
 	}
 	assertNoBindingLeak(t, strings.Join(shellSurface(shell), "\n"), "PAIR-123456", "raw-device-token", "device-token-from-keychain")
 
-	access, err := app.CheckAccess(context.Background())
+	access, err := app.CheckAccess()
 	if err != nil {
 		t.Fatalf("CheckAccess() error = %v", err)
 	}
 	assertNoBindingLeak(t, access.Diagnostics, "PAIR-123456", "raw-device-token", "device-token-from-keychain")
 
-	diagnostics, err := app.CopyDiagnostics(context.Background())
+	diagnostics, err := app.CopyDiagnostics()
 	if err != nil {
 		t.Fatalf("CopyDiagnostics() error = %v", err)
 	}

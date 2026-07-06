@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite --host 127.0.0.1 --port 34115",
+    "dev": "vite --host 127.0.0.1 --port 34116",
     "build": "tsc --noEmit && vite build",
     "test": "tsc --noEmit"
   },

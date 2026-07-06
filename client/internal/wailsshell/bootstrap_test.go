@@ -152,19 +152,19 @@ func TestBoundDesktopRuntimeProjectsStartupFailuresAsRecoverableUsableState(t *t
 			var surface string
 			var actionErr error
 			if tt.accessFailure {
-				shell, shellErr := app.Startup(ctx)
+				shell, shellErr := app.Startup()
 				if shellErr != nil {
 					t.Fatalf("Startup() error = %v, want shell usable while access check reports separately", shellErr)
 				}
 				assertShellControlsRemainUsable(t, shell)
-				access, err := app.CheckAccess(ctx)
+				access, err := app.CheckAccess()
 				if !access.RecoverableError {
 					t.Fatalf("RecoverableError = false, want true")
 				}
 				surface = access.Diagnostics
 				actionErr = err
 			} else {
-				shell, err := app.Startup(ctx)
+				shell, err := app.Startup()
 				if shell.Diagnostics.ConnectionState != appstate.ConnectionStateRecoverableFailure {
 					t.Fatalf("ConnectionState = %q, want %q", shell.Diagnostics.ConnectionState, appstate.ConnectionStateRecoverableFailure)
 				}
