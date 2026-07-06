@@ -42,9 +42,25 @@
     - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/wailsshell -run 'TestBoundApp'`: passing.
     - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/wailsshell ./client/tests/acceptance`: passing.
     - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/...`: passing.
+- Phase 3 - Separate Compact Desktop Frontend: COMPLETE
+  - Implemented a separate compact React/TypeScript utility UI under `client/desktop/frontend` over the Wails binding wrapper.
+  - Added generated-binding call wrappers for startup, API URL save, pairing, connection check, background start/stop, access check/settings, diagnostics copy, disconnect, and the non-executing Manual Sync placeholder.
+  - Implemented `wailsshell.InspectDesktopFrontend` source inspection for required utility controls, compact layout signals, forbidden CRM/auth terms, and imports that would reach a top-level frontend.
+  - Added phase-scoped source tests for required labels/controls, Manual Sync disabled placeholder visibility with no frontend sync-work path, forbidden reference reporting, compact first-view layout signal, and binding call shape.
+  - Acceptance switched on: none. `RunScenario` and real `wails dev`/`wails build` verification remain Phase 5 ownership.
+  - AC-3, AC-5, AC-6, and AC-7 closed at the frontend/source-inspection layer; AC-1 and AC-9 advanced partially as planned.
+  - Verification:
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/wailsshell -run 'TestInspectDesktopFrontend|TestDesktopFrontend'`: passing.
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/wailsshell ./client/tests/acceptance`: passing.
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/...`: passing.
+    - TypeScript no-install check: not run because `client/desktop/frontend` has no existing `node_modules` or lockfile/local dependency install to use without network/package installation.
 
 ## Soft flags
-- none
+- type: unverified
+  phase: Phase 3
+  what: TypeScript no-install check was not run.
+  why: `client/desktop/frontend` has no existing local dependencies or lockfile-installed toolchain, and network/package installation is outside the Phase 3 allowance.
+  check: Run the frontend TypeScript/build command after dependencies are installed by the Wails/frontend build path in Phase 5.
 
 ## Hard ejects
 
