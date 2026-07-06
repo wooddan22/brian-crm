@@ -162,6 +162,17 @@ func (a Adapter) Scan(ctx context.Context, request ScanRequest) (ScanResult, err
 	result.Metadata.Emitted = len(result.Store.Messages)
 	result.CursorProposal = enrichment.cursorProposal
 	result.ScannedMailboxIDs = includedMailboxIDs(result.Store.Mailboxes, result.Store.Messages)
+	chunkPlan, err := (RecordChunkPlanner{}).PlanChunks(ctx, ChunkPlanRequest{
+		Records:   result.Store.Messages,
+		BatchSize: request.BatchSize,
+	})
+	if err != nil {
+		return result, err
+	}
+	result.Chunks = chunkPlan.Chunks
+	result.ChunkCursorProposals = chunkPlan.ChunkCursorProposals
+	result.PeakBufferedMessages = chunkPlan.PeakBufferedMessages
+	result.LoadedFullMailboxBeforeEmit = false
 	return result, nil
 }
 

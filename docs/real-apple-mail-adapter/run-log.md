@@ -82,6 +82,28 @@
     - `EMLXReader` now opens message files read-only, unwraps `.emlx` byte-count envelopes, reads MIME/plain/HTML bodies, derives readable text from HTML-only local bodies, preserves only valid threading headers, and returns deterministic local item failures for missing, corrupt, or locally unavailable bodies.
     - `Adapter.Scan` now enriches schema metadata records with local message-file body/header content before `localmail.AppleMailReader` normalization, records message-file read-only access trace evidence, skips deterministic item-level body failures with sanitized count diagnostics, and advances the scan cursor proposal past skipped message-local failures.
     - Acceptance and package fixtures now create concrete local message files for scan fixtures, including corrupt `.emlx` content when an existing fixture marks `CorruptBody`.
+- phase: Phase 4 - Streaming Pagination And Per-Chunk Cursor Proposals
+  status: complete
+  date: 2026-07-06
+  acs_closed: AC-18, AC-22
+  partial_acs: AC-21, AC-23
+  reinforced:
+    - AC-14
+  tests_added:
+    - `client/internal/applemail/chunks_phase4_test.go`: deterministic extractor ordering for the chunk iterator, 205-record and 1000-record chunk planning, per-chunk cursor proposals from the last emitted record, batch-size normalization with a hard cap of 100, scan cursor advancement past deterministic item-level file failures, bounded peak-buffer metrics, and preservation of the ordered iterator stream without planner-side sorting.
+  acceptance_switched_on:
+    - AC-18: `TestRealAppleMailAC18PerChunkCursorProposals`
+    - AC-22: `TestRealAppleMailAC22BoundedMemoryAndPagination`
+  verification:
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/applemail -run 'Test(ExtractorOrdersRecordsDeterministicallyForChunkIterator|RecordChunkPlanner|ScanChunkPlanning)' -count=1` passed
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/applemail -count=1` passed
+    - `GOCACHE=/private/tmp/brian-crm-go-build REAL_APPLE_MAIL_ADAPTER_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestRealAppleMailAC(18PerChunkCursorProposals|22BoundedMemoryAndPagination)$' -count=1` passed
+    - `GOCACHE=/private/tmp/brian-crm-go-build REAL_APPLE_MAIL_ADAPTER_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestRealAppleMailAC(1SupportedLayoutDiscovery|2UnsupportedLayoutRecovery|3RuntimeSchemaSelectionUsesCapabilitiesNotFolderNames|4ReadOnlySourceAccess|5RealAdapterFixtureScan|6MessageIdentityPreservation|7StableSourceAccountFallback|8SourceMessageIDSelection|9ThreadingHeaderPreservation|10BodyExtractionPriority|11HTMLBodyFallback|12MailboxAppearancePreservation|13DefaultMailboxScope|14MessageLocalFailureHandling|15SystemicFailureHandling|16StrictLocalOperation|17RootOverrideForFixtures|18PerChunkCursorProposals|22BoundedMemoryAndPagination)$' -count=1` passed
+    - `GOCACHE=/private/tmp/brian-crm-go-build REAL_APPLE_MAIL_ADAPTER_ACCEPTANCE=1 go test ./client/tests/acceptance -run TestRealAppleMail -count=1` failed only AC-19 and AC-20, which remain Phase 5 sync/watermark work; 21/23 top-level AC tests passed, 2 failed, 0 skipped.
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/applemail ./client/tests/acceptance -count=1` passed
+  notes:
+    - `RecordChunkPlanner` now normalizes empty, negative, and over-limit batch sizes to a hard cap of 100, emits bounded record chunks in iterator order, records peak buffered messages, and attaches one cursor proposal per chunk based on that chunk's last emitted record.
+    - `Adapter.Scan` now exposes chunk records, per-chunk cursor proposals, peak-buffer metrics, and `LoadedFullMailboxBeforeEmit=false` while preserving the scan-level cursor proposal that can advance past deterministic item-level failures.
 
 ## Soft Flags
 - type: interpretation
@@ -94,5 +116,10 @@
   what: `TestRealAppleMailAC22BoundedMemoryAndPagination` is top-level green even though adapter chunk planning is still Phase 4.
   why: The current acceptance assertion allows zero chunks and zero buffered messages, so Phase 2 does not claim AC-22 despite the full gated count marking it pass.
   check: Phase 4 should add adapter chunk planning and strengthen or satisfy AC-22 with non-empty bounded chunks.
+- type: unverified
+  phase: Phase 4
+  what: Large-mailbox no-full-load behavior is verified at the chunk planner buffer boundary, while current fixture extraction still materializes `Store.Messages` for acceptance visibility.
+  why: The approved scaffold and acceptance harness expose an in-memory `localmail.AppleMailStore`; replacing schema extraction with a streaming database iterator would cross the Phase 4 contract more broadly than needed for AC-18/AC-22.
+  check: Phase 6 should decide whether to keep the fixture-level metric proof or add a production iterator metric once the final harness is wired.
 
 ## Hard Ejects
