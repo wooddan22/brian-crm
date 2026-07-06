@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from "react";
 import {
   DesktopApp,
   defaultManualSyncPlaceholder,
+  sanitizeDisplayText,
+  sanitizeErrorMessage,
   type AccessChecklistViewModel,
   type ManualSyncResult,
   type ShellField,
@@ -23,13 +25,13 @@ export async function loadStartupState(): Promise<UtilityViewState> {
       diagnostics: {
         ...emptyShell.diagnostics,
         connectionState: "Recoverable failure",
-        lastSanitizedError: errorMessage(error),
+        lastSanitizedError: sanitizeErrorMessage(error),
       },
     })),
     DesktopApp.CheckAccess().catch((error: unknown) => ({
       ...emptyAccess,
       topLevelStatus: "Access status unavailable",
-      diagnostics: errorMessage(error),
+      diagnostics: sanitizeErrorMessage(error),
       recoverableError: true,
     })),
     DesktopApp.ManualSync().catch(() => defaultManualSyncPlaceholder()),
@@ -39,8 +41,8 @@ export async function loadStartupState(): Promise<UtilityViewState> {
     shell,
     access,
     manualSyncPlaceholder,
-    diagnostics: shell.diagnostics.lastSanitizedError || access.diagnostics,
-    error: shell.diagnostics.lastSanitizedError || access.diagnostics || undefined,
+    diagnostics: sanitizeDisplayText(shell.diagnostics.lastSanitizedError || access.diagnostics),
+    error: sanitizeDisplayText(shell.diagnostics.lastSanitizedError || access.diagnostics || "") || undefined,
   };
 }
 
@@ -83,22 +85,28 @@ export function App() {
     [view.shell],
   );
 
-  const runShellAction = async (name: string, action: () => Promise<ShellViewModel>) => {
+  const runShellAction = async (
+    name: string,
+    action: () => Promise<ShellViewModel>,
+    sensitiveValues: string[] = [],
+  ) => {
     setBusyAction(name);
     try {
       const shell = await action();
       setView((current) => ({
         ...current,
         shell,
-        diagnostics: shell.diagnostics.lastSanitizedError || current.diagnostics,
-        error: shell.diagnostics.lastSanitizedError || undefined,
+        diagnostics: sanitizeDisplayText(shell.diagnostics.lastSanitizedError || current.diagnostics || "", sensitiveValues),
+        error: shell.diagnostics.lastSanitizedError
+          ? sanitizeDisplayText(shell.diagnostics.lastSanitizedError, sensitiveValues)
+          : undefined,
       }));
       setLastAction(name);
     } catch (error) {
       setView((current) => ({
         ...current,
-        diagnostics: errorMessage(error),
-        error: errorMessage(error),
+        diagnostics: sanitizeErrorMessage(error, sensitiveValues),
+        error: sanitizeErrorMessage(error, sensitiveValues),
       }));
     } finally {
       setBusyAction(null);
@@ -112,15 +120,15 @@ export function App() {
       setView((current) => ({
         ...current,
         access,
-        diagnostics: access.diagnostics || current.diagnostics,
-        error: access.recoverableError ? access.diagnostics : undefined,
+        diagnostics: sanitizeDisplayText(access.diagnostics || current.diagnostics || ""),
+        error: access.recoverableError ? sanitizeDisplayText(access.diagnostics) : undefined,
       }));
       setLastAction(name);
     } catch (error) {
       setView((current) => ({
         ...current,
-        diagnostics: errorMessage(error),
-        error: errorMessage(error),
+        diagnostics: sanitizeErrorMessage(error),
+        error: sanitizeErrorMessage(error),
       }));
     } finally {
       setBusyAction(null);
@@ -131,13 +139,13 @@ export function App() {
     setBusyAction("Copy Diagnostics");
     try {
       const diagnostics = await DesktopApp.CopyDiagnostics();
-      setView((current) => ({ ...current, diagnostics }));
+      setView((current) => ({ ...current, diagnostics: sanitizeDisplayText(diagnostics) }));
       setLastAction("Diagnostics copied");
     } catch (error) {
       setView((current) => ({
         ...current,
-        diagnostics: errorMessage(error),
-        error: errorMessage(error),
+        diagnostics: sanitizeErrorMessage(error),
+        error: sanitizeErrorMessage(error),
       }));
     } finally {
       setBusyAction(null);
@@ -193,7 +201,7 @@ export function App() {
                 const shell = await DesktopApp.PairDevice(pairingCode);
                 setPairingCode("");
                 return shell;
-              })
+              }, [pairingCode])
             }
             disabled={busyAction !== null || pairingCode.trim() === ""}
           >
@@ -315,11 +323,4 @@ const emptyAccess: AccessChecklistViewModel = {
 
 function fieldValue(fields: ShellField[], id: string): string {
   return fields.find((field) => field.id === id)?.value ?? "";
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) {
-    return error.message;
-  }
-  return String(error || "Recoverable desktop state unavailable");
 }

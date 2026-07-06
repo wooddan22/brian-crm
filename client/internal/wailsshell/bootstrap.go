@@ -50,6 +50,7 @@ func NewDesktopRuntime(ctx context.Context, options BootstrapOptions) (*DesktopR
 	stateStore := appstate.Store(stateSQLite)
 	sourceStore := sourceaccess.Store(stateSQLite)
 	tokenStore := tokenStoreFor(normalized)
+	accessChecker := sourceaccess.Checker(sourceaccess.ProbeChecker{})
 
 	switch normalizeStartupFailure(normalized.ForcedStartupFailure) {
 	case "config":
@@ -60,6 +61,8 @@ func NewDesktopRuntime(ctx context.Context, options BootstrapOptions) (*DesktopR
 		sourceStore = failing
 	case "keychain":
 		tokenStore = failingTokenStore{err: errors.New("keychain read failed")}
+	case "access":
+		accessChecker = failingAccessChecker{err: errors.New("access check failed")}
 	}
 
 	app := appshell.NewApp(appshell.Dependencies{
@@ -67,7 +70,7 @@ func NewDesktopRuntime(ctx context.Context, options BootstrapOptions) (*DesktopR
 		StateStore:  stateStore,
 		TokenStore:  tokenStore,
 		SourceAccess: sourceaccess.Service{
-			Checker:        sourceaccess.ProbeChecker{},
+			Checker:        accessChecker,
 			Store:          sourceStore,
 			SettingsOpener: sourceaccess.NewDefaultSettingsOpener(),
 		},
@@ -128,6 +131,8 @@ func normalizeStartupFailure(value string) string {
 		return "sqlite"
 	case "keychain", "keychain_read_failed", "keychain read failed":
 		return "keychain"
+	case "access", "access_check_failed", "access check failed":
+		return "access"
 	default:
 		return ""
 	}
@@ -209,4 +214,12 @@ func (s failingStateStore) LoadAccessSnapshot(context.Context) (sourceaccess.Sna
 
 func (s failingStateStore) LoadAccessSummaries(context.Context, int) ([]sourceaccess.Summary, error) {
 	return nil, s.err
+}
+
+type failingAccessChecker struct {
+	err error
+}
+
+func (c failingAccessChecker) CheckAccess(context.Context, sourceaccess.CheckRequest) (sourceaccess.CheckResult, error) {
+	return sourceaccess.CheckResult{Recoverable: true}, c.err
 }

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"salesdeal/client/internal/appshell"
 	"salesdeal/client/internal/appstate"
 	"salesdeal/client/internal/appui"
 )
@@ -94,6 +95,93 @@ func TestNewDesktopRuntimeProjectsLocalStartupFailuresAsRecoverablePresenterStat
 	}
 }
 
+func TestBoundDesktopRuntimeProjectsStartupFailuresAsRecoverableUsableState(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		forcedFailure  string
+		accessFailure  bool
+		wantDiagnostic string
+	}{
+		{
+			name:           "config read",
+			forcedFailure:  "config_read_failed",
+			wantDiagnostic: "config read failed",
+		},
+		{
+			name:           "sqlite read",
+			forcedFailure:  "sqlite_open_failed",
+			wantDiagnostic: "sqlite read failed",
+		},
+		{
+			name:           "keychain read",
+			forcedFailure:  "keychain_read_failed",
+			wantDiagnostic: "keychain read failed",
+		},
+		{
+			name:           "access check",
+			forcedFailure:  "access_check_failed",
+			accessFailure:  true,
+			wantDiagnostic: "access check failed",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := context.Background()
+			runtime, err := NewDesktopRuntime(ctx, BootstrapOptions{
+				ConfigDir:            filepath.Join(t.TempDir(), "config"),
+				StatePath:            filepath.Join(t.TempDir(), "state", "app-state.sqlite"),
+				UseKeychain:          false,
+				ForcedStartupFailure: tt.forcedFailure,
+			})
+			if err != nil {
+				t.Fatalf("NewDesktopRuntime() error = %v", err)
+			}
+			app, err := NewBoundApp(BindingOptions{
+				ShellPresenter:  runtime.Presenter,
+				AccessPresenter: runtime.Presenter,
+			})
+			if err != nil {
+				t.Fatalf("NewBoundApp() error = %v", err)
+			}
+
+			var surface string
+			var actionErr error
+			if tt.accessFailure {
+				shell, shellErr := app.Startup(ctx)
+				if shellErr != nil {
+					t.Fatalf("Startup() error = %v, want shell usable while access check reports separately", shellErr)
+				}
+				assertShellControlsRemainUsable(t, shell)
+				access, err := app.CheckAccess(ctx)
+				if !access.RecoverableError {
+					t.Fatalf("RecoverableError = false, want true")
+				}
+				surface = access.Diagnostics
+				actionErr = err
+			} else {
+				shell, err := app.Startup(ctx)
+				if shell.Diagnostics.ConnectionState != appstate.ConnectionStateRecoverableFailure {
+					t.Fatalf("ConnectionState = %q, want %q", shell.Diagnostics.ConnectionState, appstate.ConnectionStateRecoverableFailure)
+				}
+				assertShellControlsRemainUsable(t, shell)
+				surface = strings.Join(shellSurface(shell), "\n")
+				actionErr = err
+			}
+			if actionErr == nil {
+				t.Fatalf("bound action error = nil, want recoverable startup error")
+			}
+			if !strings.Contains(surface, tt.wantDiagnostic) {
+				t.Fatalf("surface = %q, want diagnostic %q", surface, tt.wantDiagnostic)
+			}
+		})
+	}
+}
+
 func TestWailsProjectMetadataUsesDesktopFrontendRoot(t *testing.T) {
 	t.Parallel()
 
@@ -129,6 +217,44 @@ func TestWailsProjectMetadataUsesDesktopFrontendRoot(t *testing.T) {
 func shellHasField(fields []appui.Field, id string, label string) bool {
 	for _, field := range fields {
 		if field.ID == id && field.Label == label {
+			return true
+		}
+	}
+	return false
+}
+
+func assertShellControlsRemainUsable(t *testing.T, shell appui.ShellViewModel) {
+	t.Helper()
+	for _, field := range []struct {
+		id    string
+		label string
+	}{
+		{id: "api_url", label: "Cloud API URL"},
+		{id: "pairing_code", label: "Pairing Code"},
+	} {
+		if !shellHasEditableField(shell.Fields, field.id, field.label) {
+			t.Fatalf("shell fields = %#v, missing editable %q", shell.Fields, field.label)
+		}
+	}
+	for _, action := range []string{"save_api_url", "pair_device", "check_connection", "disconnect"} {
+		if !shellHasAction(shell.Actions, action) {
+			t.Fatalf("shell actions = %#v, missing usable action %q", shell.Actions, action)
+		}
+	}
+}
+
+func shellHasEditableField(fields []appui.Field, id string, label string) bool {
+	for _, field := range fields {
+		if field.ID == id && field.Label == label && field.Editable {
+			return true
+		}
+	}
+	return false
+}
+
+func shellHasAction(actions []appshell.Action, id string) bool {
+	for _, action := range actions {
+		if action.ID == id {
 			return true
 		}
 	}

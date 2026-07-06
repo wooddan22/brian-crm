@@ -279,6 +279,18 @@ func TestBoundAppResultsRedactSubmittedPairingCodesAndRawTokens(t *testing.T) {
 	assertNoBindingLeak(t, diagnostics, "PAIR-123456", "raw-device-token", "device-token-from-keychain")
 }
 
+func TestBindingRedactionCoversPhase4SecretVariants(t *testing.T) {
+	sensitive := []string{"PAIR-123456", "raw-device-token", "Bearer raw-device-token", "device-token-from-keychain"}
+	surface := redactBindingText(
+		"pairing PAIR-123456 bearer Bearer raw-device-token raw raw-device-token keychain device-token-from-keychain",
+		sensitive,
+	)
+	assertNoBindingLeak(t, surface, sensitive...)
+	if !strings.Contains(surface, "[REDACTED]") {
+		t.Fatalf("surface = %q, want redaction marker", surface)
+	}
+}
+
 func shellVM(marker string) appui.ShellViewModel {
 	return appui.ShellViewModel{
 		Title: "Local Sync Utility",

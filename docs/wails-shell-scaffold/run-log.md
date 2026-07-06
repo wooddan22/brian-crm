@@ -54,12 +54,30 @@
     - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/wailsshell ./client/tests/acceptance`: passing.
     - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/...`: passing.
     - TypeScript no-install check: not run because `client/desktop/frontend` has no existing `node_modules` or lockfile/local dependency install to use without network/package installation.
+- Phase 4 - Recoverable Startup Failures And Secret-Safe Diagnostics: COMPLETE
+  - Added deterministic `access_check_failed` bootstrap injection alongside existing config, SQLite, and Keychain failure injection.
+  - Projected config, SQLite, Keychain, and access startup failures through the bound desktop shell as recoverable state with usable Cloud API URL, pairing, connection, diagnostics, and disconnect controls.
+  - Added frontend-side sanitization for Wails-normalized shell/access state, copied diagnostics, caught errors, submitted pairing codes, bearer tokens, raw device tokens, and Keychain token-like values.
+  - Reinforced binding diagnostics/action redaction for pairing code, bearer token, raw device token, and Keychain token variants.
+  - Acceptance switched on: none. `RunScenario`, acceptance harness mechanics, and Wails dev/build checks remain Phase 5 ownership.
+  - AC-3 reinforced; AC-8 and AC-9 closed at the bootstrap/binding/frontend source layer as planned.
+  - Verification:
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/wailsshell -run 'Test(BoundDesktopRuntimeProjectsStartupFailuresAsRecoverableUsableState|DesktopFrontendRedactsSecretsBeforeRenderingAndCopying|BindingRedactionCoversPhase4SecretVariants)'`: passing.
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/wailsshell`: passing.
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/wailsshell ./client/tests/acceptance`: passing.
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/...`: passing.
+    - Frontend TypeScript/build check: not run because `client/desktop/frontend` has no installed dependencies or local build path available without package installation.
 
 ## Soft flags
 - type: unverified
   phase: Phase 3
   what: TypeScript no-install check was not run.
   why: `client/desktop/frontend` has no existing local dependencies or lockfile-installed toolchain, and network/package installation is outside the Phase 3 allowance.
+  check: Run the frontend TypeScript/build command after dependencies are installed by the Wails/frontend build path in Phase 5.
+- type: unverified
+  phase: Phase 4
+  what: Frontend TypeScript/build verification was not run after redaction source edits.
+  why: `client/desktop/frontend` still has no installed dependencies or local build path available without network/package installation.
   check: Run the frontend TypeScript/build command after dependencies are installed by the Wails/frontend build path in Phase 5.
 
 ## Hard ejects

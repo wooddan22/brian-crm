@@ -84,41 +84,69 @@ declare global {
   }
 }
 
+const redacted = "[REDACTED]";
+const pairingCodePattern = /\bPAIR-[A-Za-z0-9-]+\b/g;
+const bearerTokenPattern = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
+const tokenLikePattern =
+  /\b(?:[A-Za-z0-9._~+/=]+-[A-Za-z0-9._~+/=-]*token[A-Za-z0-9._~+/=-]*|[A-Za-z0-9._~+/=-]*token[A-Za-z0-9._~+/=]*-[A-Za-z0-9._~+/=-]+)\b/gi;
+
 export const DesktopApp = {
   async Startup(): Promise<ShellViewModel> {
-    return normalizeShellViewModel(await generatedBoundApp().Startup());
+    return sanitizeShellViewModel(normalizeShellViewModel(await generatedBoundApp().Startup()));
   },
   async SaveAPIURL(rawURL: string): Promise<ShellViewModel> {
-    return normalizeShellViewModel(await generatedBoundApp().SaveAPIURL(rawURL));
+    return sanitizeShellViewModel(normalizeShellViewModel(await generatedBoundApp().SaveAPIURL(rawURL)));
   },
   async PairDevice(code: string): Promise<ShellViewModel> {
-    return normalizeShellViewModel(await generatedBoundApp().PairDevice(code));
+    return sanitizeShellViewModel(normalizeShellViewModel(await generatedBoundApp().PairDevice(code)), [code]);
   },
   async CheckConnection(): Promise<ShellViewModel> {
-    return normalizeShellViewModel(await generatedBoundApp().CheckConnection());
+    return sanitizeShellViewModel(normalizeShellViewModel(await generatedBoundApp().CheckConnection()));
   },
   async StartBackgroundSync(): Promise<ShellViewModel> {
-    return normalizeShellViewModel(await generatedBoundApp().StartBackgroundSync());
+    return sanitizeShellViewModel(normalizeShellViewModel(await generatedBoundApp().StartBackgroundSync()));
   },
   async StopBackgroundSync(): Promise<ShellViewModel> {
-    return normalizeShellViewModel(await generatedBoundApp().StopBackgroundSync());
+    return sanitizeShellViewModel(normalizeShellViewModel(await generatedBoundApp().StopBackgroundSync()));
   },
   async CheckAccess(): Promise<AccessChecklistViewModel> {
-    return normalizeAccessChecklistViewModel(await generatedBoundApp().CheckAccess());
+    return sanitizeAccessChecklistViewModel(normalizeAccessChecklistViewModel(await generatedBoundApp().CheckAccess()));
   },
   async OpenFullDiskAccessSettings(): Promise<AccessChecklistViewModel> {
-    return normalizeAccessChecklistViewModel(await generatedBoundApp().OpenFullDiskAccessSettings());
+    return sanitizeAccessChecklistViewModel(
+      normalizeAccessChecklistViewModel(await generatedBoundApp().OpenFullDiskAccessSettings()),
+    );
   },
   async CopyDiagnostics(): Promise<string> {
-    return generatedBoundApp().CopyDiagnostics();
+    return sanitizeDisplayText(await generatedBoundApp().CopyDiagnostics());
   },
   async Disconnect(): Promise<ShellViewModel> {
-    return normalizeShellViewModel(await generatedBoundApp().Disconnect());
+    return sanitizeShellViewModel(normalizeShellViewModel(await generatedBoundApp().Disconnect()));
   },
   async ManualSync(): Promise<ManualSyncResult> {
     return normalizeManualSyncResult(await generatedBoundApp().ManualSync());
   },
 };
+
+export function sanitizeDisplayText(text: string, sensitiveValues: string[] = []): string {
+  let sanitized = text;
+  for (const value of sensitiveValues) {
+    if (value) {
+      sanitized = sanitized.replace(new RegExp(escapeRegExp(value), "g"), redacted);
+    }
+  }
+  return sanitized
+    .replace(bearerTokenPattern, redacted)
+    .replace(pairingCodePattern, redacted)
+    .replace(tokenLikePattern, redacted);
+}
+
+export function sanitizeErrorMessage(error: unknown, sensitiveValues: string[] = []): string {
+  if (error instanceof Error) {
+    return sanitizeDisplayText(error.message, sensitiveValues);
+  }
+  return sanitizeDisplayText(String(error || "Recoverable desktop state unavailable"), sensitiveValues);
+}
 
 export function defaultManualSyncPlaceholder(): ManualSyncResult {
   return {
@@ -221,6 +249,59 @@ function normalizeManualSyncResult(raw: unknown): ManualSyncResult {
   };
 }
 
+function sanitizeShellViewModel(shell: ShellViewModel, sensitiveValues: string[] = []): ShellViewModel {
+  return {
+    title: sanitizeDisplayText(shell.title, sensitiveValues),
+    fields: shell.fields.map((field) => ({
+      id: sanitizeDisplayText(field.id, sensitiveValues),
+      label: sanitizeDisplayText(field.label, sensitiveValues),
+      value: sanitizeDisplayText(field.value, sensitiveValues),
+      secret: field.secret,
+      editable: field.editable,
+    })),
+    actions: shell.actions.map((action) => ({
+      id: sanitizeDisplayText(action.id, sensitiveValues),
+      label: sanitizeDisplayText(action.label, sensitiveValues),
+    })),
+    diagnostics: {
+      apiURL: sanitizeOptionalText(shell.diagnostics.apiURL, sensitiveValues),
+      deviceName: sanitizeOptionalText(shell.diagnostics.deviceName, sensitiveValues),
+      appVersion: sanitizeOptionalText(shell.diagnostics.appVersion, sensitiveValues),
+      connectionState: sanitizeOptionalText(shell.diagnostics.connectionState, sensitiveValues),
+      lastCheckResult: sanitizeOptionalText(shell.diagnostics.lastCheckResult, sensitiveValues),
+      lastSanitizedError: sanitizeOptionalText(shell.diagnostics.lastSanitizedError, sensitiveValues),
+      backgroundPreference: sanitizeOptionalText(shell.diagnostics.backgroundPreference, sensitiveValues),
+    },
+    forbiddenViews: shell.forbiddenViews?.map((value) => sanitizeDisplayText(value, sensitiveValues)),
+  };
+}
+
+function sanitizeAccessChecklistViewModel(
+  access: AccessChecklistViewModel,
+  sensitiveValues: string[] = [],
+): AccessChecklistViewModel {
+  return {
+    topLevelStatus: sanitizeDisplayText(access.topLevelStatus, sensitiveValues),
+    sources: access.sources.map((source) => ({
+      source: sanitizeDisplayText(source.source, sensitiveValues),
+      state: sanitizeDisplayText(source.state, sensitiveValues),
+      copy: source.copy.map((value) => sanitizeDisplayText(value, sensitiveValues)),
+      actions: source.actions.map((value) => sanitizeDisplayText(value, sensitiveValues)),
+      accessibilityLabel: sanitizeDisplayText(source.accessibilityLabel, sensitiveValues),
+    })),
+    diagnostics: sanitizeDisplayText(access.diagnostics, sensitiveValues),
+    fallbackInstructions: access.fallbackInstructions,
+    recoverableError: access.recoverableError,
+    restartGuidance: access.restartGuidance,
+    checklistShown: access.checklistShown,
+    accessibilityLabels: access.accessibilityLabels.map((value) => sanitizeDisplayText(value, sensitiveValues)),
+  };
+}
+
+function sanitizeOptionalText(value: string | undefined, sensitiveValues: string[]): string | undefined {
+  return value === undefined ? undefined : sanitizeDisplayText(value, sensitiveValues);
+}
+
 function objectValue(raw: unknown): Record<string, unknown> {
   if (raw && typeof raw === "object") {
     return raw as Record<string, unknown>;
@@ -246,4 +327,8 @@ function booleanValue(raw: unknown): boolean {
 
 function numberValue(raw: unknown): number {
   return typeof raw === "number" ? raw : 0;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }

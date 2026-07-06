@@ -88,6 +88,39 @@ func TestDesktopFrontendBindingCallShape(t *testing.T) {
 	}
 }
 
+func TestDesktopFrontendRedactsSecretsBeforeRenderingAndCopying(t *testing.T) {
+	t.Parallel()
+
+	appSource := readFrontendSource(t, "src", "App.tsx")
+	bindingsSource := readFrontendSource(t, "src", "wails-bindings.ts")
+
+	for _, want := range []string{
+		`type="password"`,
+		"setPairingCode(\"\")",
+		"}, [pairingCode])",
+		"sanitizeErrorMessage(error, sensitiveValues)",
+		"sanitizeDisplayText(diagnostics)",
+	} {
+		if !strings.Contains(appSource, want) {
+			t.Fatalf("App.tsx missing frontend secret-safety signal %q", want)
+		}
+	}
+
+	for _, want := range []string{
+		"export function sanitizeDisplayText",
+		"export function sanitizeErrorMessage",
+		"pairingCodePattern",
+		"bearerTokenPattern",
+		"tokenLikePattern",
+		"sanitizeShellViewModel(normalizeShellViewModel(await generatedBoundApp().PairDevice(code)), [code])",
+		"return sanitizeDisplayText(await generatedBoundApp().CopyDiagnostics())",
+	} {
+		if !strings.Contains(bindingsSource, want) {
+			t.Fatalf("wails-bindings.ts missing frontend redaction signal %q", want)
+		}
+	}
+}
+
 func TestInspectDesktopFrontendReportsForbiddenReferences(t *testing.T) {
 	t.Parallel()
 
