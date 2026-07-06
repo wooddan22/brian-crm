@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ChangeEvent } from "react";
 import {
   DesktopApp,
   defaultManualSyncPlaceholder,
@@ -93,7 +93,7 @@ export function App() {
     setBusyAction(name);
     try {
       const shell = await action();
-      setView((current) => ({
+      setView((current: UtilityViewState) => ({
         ...current,
         shell,
         diagnostics: sanitizeDisplayText(shell.diagnostics.lastSanitizedError || current.diagnostics || "", sensitiveValues),
@@ -103,7 +103,7 @@ export function App() {
       }));
       setLastAction(name);
     } catch (error) {
-      setView((current) => ({
+      setView((current: UtilityViewState) => ({
         ...current,
         diagnostics: sanitizeErrorMessage(error, sensitiveValues),
         error: sanitizeErrorMessage(error, sensitiveValues),
@@ -117,7 +117,7 @@ export function App() {
     setBusyAction(name);
     try {
       const access = await action();
-      setView((current) => ({
+      setView((current: UtilityViewState) => ({
         ...current,
         access,
         diagnostics: sanitizeDisplayText(access.diagnostics || current.diagnostics || ""),
@@ -125,7 +125,7 @@ export function App() {
       }));
       setLastAction(name);
     } catch (error) {
-      setView((current) => ({
+      setView((current: UtilityViewState) => ({
         ...current,
         diagnostics: sanitizeErrorMessage(error),
         error: sanitizeErrorMessage(error),
@@ -139,10 +139,10 @@ export function App() {
     setBusyAction("Copy Diagnostics");
     try {
       const diagnostics = await DesktopApp.CopyDiagnostics();
-      setView((current) => ({ ...current, diagnostics: sanitizeDisplayText(diagnostics) }));
+      setView((current: UtilityViewState) => ({ ...current, diagnostics: sanitizeDisplayText(diagnostics) }));
       setLastAction("Diagnostics copied");
     } catch (error) {
-      setView((current) => ({
+      setView((current: UtilityViewState) => ({
         ...current,
         diagnostics: sanitizeErrorMessage(error),
         error: sanitizeErrorMessage(error),
@@ -174,7 +174,7 @@ export function App() {
             type="url"
             value={apiURL}
             placeholder="https://api.example.com"
-            onChange={(event) => setAPIURL(event.currentTarget.value)}
+            onChange={(event: ChangeEvent<HTMLInputElement>) => setAPIURL(event.currentTarget.value)}
           />
           <button
             type="button"
@@ -192,7 +192,7 @@ export function App() {
             type="password"
             value={pairingCode}
             autoComplete="one-time-code"
-            onChange={(event) => setPairingCode(event.currentTarget.value)}
+            onChange={(event: ChangeEvent<HTMLInputElement>) => setPairingCode(event.currentTarget.value)}
           />
           <button
             type="button"

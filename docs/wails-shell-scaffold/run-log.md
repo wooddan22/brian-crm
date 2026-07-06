@@ -82,23 +82,44 @@
     - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/...`: passing.
     - Wails CLI prerequisite check: `which wails` found `/Users/danielwood/go/bin/wails`.
     - Frontend dependency prerequisite check: `test -d client/desktop/frontend/node_modules` failed; `wails build`, bounded `wails dev`, and frontend TypeScript/build verification were not run because they would require package installation.
+- Phase 5 correction - Frontend dependency and TypeScript verification: COMPLETE
+  - Installed the desktop frontend dependencies already required for AC-1/AC-2 verification and added reproducible React type metadata through `client/desktop/frontend/package-lock.json`.
+  - Added `@types/react` and `@types/react-dom` as frontend dev dependencies.
+  - Made the `App.tsx` React state-updater and input change-event callback parameter types explicit without loosening `tsconfig` strictness.
+  - Frontend TypeScript and production build verification now run successfully.
+  - The Wails shell acceptance harness now reaches real Wails CLI execution for AC-1 and AC-2, but both remain not verified because Wails exits with `Unable to find Wails in go.mod`; correcting that requires a Go module/Wails project dependency change outside this correction's allowed working set.
+  - Verification:
+    - `npm install --save-dev @types/react@^18.2.0 @types/react-dom@^18.2.0` in `client/desktop/frontend`: passing; reported `2 vulnerabilities` and no audit fix was run.
+    - `npm run test` in `client/desktop/frontend`: passing.
+    - `npm run build` in `client/desktop/frontend`: passing.
+    - `GOCACHE=/private/tmp/brian-crm-go-build WAILS_SHELL_SCAFFOLD_ACCEPTANCE=1 go test ./client/tests/acceptance -run WailsShell`: failing for AC-1/AC-2 with Wails CLI `Unable to find Wails in go.mod`; no AC-3 through AC-9 failures were reported.
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/...`: passing.
 
 ## Soft flags
+
+### Resolved by Phase 5 correction
 - type: unverified
   phase: Phase 3
   what: TypeScript no-install check was not run.
   why: `client/desktop/frontend` has no existing local dependencies or lockfile-installed toolchain, and network/package installation is outside the Phase 3 allowance.
-  check: Run the frontend TypeScript/build command after dependencies are installed by the Wails/frontend build path in Phase 5.
+  check: Resolved by Phase 5 correction; `npm run test` and `npm run build` now pass in `client/desktop/frontend`.
 - type: unverified
   phase: Phase 4
   what: Frontend TypeScript/build verification was not run after redaction source edits.
   why: `client/desktop/frontend` still has no installed dependencies or local build path available without network/package installation.
-  check: Run the frontend TypeScript/build command after dependencies are installed by the Wails/frontend build path in Phase 5.
+  check: Resolved by Phase 5 correction; `npm run test` and `npm run build` now pass in `client/desktop/frontend`.
 - type: unverified
   phase: Phase 5
   what: AC-1, AC-2, frontend TypeScript/build verification, `wails build`, and bounded `wails dev` were not run.
   why: Wails CLI is installed, but `client/desktop/frontend/node_modules` is absent, so running Wails/frontend commands would require package installation.
-  check: Install frontend dependencies for `client/desktop/frontend`, then run the frontend build, `cd client/desktop && wails build`, and a bounded `wails dev` probe.
+  check: Partially resolved by Phase 5 correction; frontend dependencies are installed and frontend TypeScript/build verification passes.
+
+### Remaining
+- type: unverified
+  phase: Phase 5 correction
+  what: AC-1 and AC-2 real Wails CLI verification remains unverified after frontend dependencies were installed.
+  why: `wails dev` and `wails build` now run but fail with `Unable to find Wails in go.mod`; correcting the Go module/Wails dependency layout is outside this correction's allowed working set.
+  check: Authorize a follow-up native Wails module correction, then rerun `GOCACHE=/private/tmp/brian-crm-go-build WAILS_SHELL_SCAFFOLD_ACCEPTANCE=1 go test ./client/tests/acceptance -run WailsShell`.
 
 ## Hard ejects
 
