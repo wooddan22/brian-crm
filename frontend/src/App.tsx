@@ -131,6 +131,7 @@ function AuthenticatedApp() {
         {currentUser.role === "super_admin" ? (
           <>
             <UserManagementView initialUsers={[currentUser]} invitations={[]} />
+            <SyncDevicesView currentUser={currentUser} />
             <AdminSyncDevicesView />
           </>
         ) : (
