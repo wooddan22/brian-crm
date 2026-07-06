@@ -125,6 +125,29 @@
     - `Adapter.RunSyncChunk` now delegates to the existing Apple Mail sync chunk boundary, preserving the previous cursor on context failure, mapping adapter cloud outcomes into sync outcomes, and using the durable watermark store supplied to `NewAdapter`.
     - Adapter-level `quarantined_safe` outcomes are passed through as safe invalid/quarantine records so durable progress can advance only after the watermark store receives matching quarantine evidence.
     - Source account and mailbox stream propagation remains aligned with existing sync behavior: the source account is inferred from normalized messages and the mailbox stream from the proposed or previous cursor.
+- phase: Phase 6 - Privacy, Immutability, And Full Acceptance Wiring
+  status: complete
+  date: 2026-07-06
+  acs_closed: AC-21, AC-23
+  final_verification: AC-1 through AC-20, AC-22
+  partial_acs: none
+  tests_added:
+    - `client/internal/applemail/privacy_phase6_test.go`: diagnostics leak coverage for local paths, body text, raw headers, bearer tokens, and pairing codes; probe+scan hash/mtime preservation for SQLite databases, sidecars, and message files; mixed success/skip metadata aggregation; access trace completeness.
+  acceptance_switched_on:
+    - AC-21: `TestRealAppleMailAC21PrivacySafeDiagnostics`
+    - AC-23: `TestRealAppleMailAC23NoSourceFileModification`
+  verification:
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/applemail -run 'TestPhase6|TestSanitizeProbeDiagnosticsRedactsPathsAndSecrets' -count=1` passed
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/applemail -count=1` passed
+    - `GOCACHE=/private/tmp/brian-crm-go-build REAL_APPLE_MAIL_ADAPTER_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestRealAppleMailAC(21PrivacySafeDiagnostics|23NoSourceFileModification)$' -count=1` passed
+    - `GOCACHE=/private/tmp/brian-crm-go-build REAL_APPLE_MAIL_ADAPTER_ACCEPTANCE=1 go test ./client/tests/acceptance -run TestRealAppleMail -count=1` passed; 23/23 top-level Real Apple Mail Adapter AC tests passed, 0 skipped.
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/applemail ./client/tests/acceptance -count=1` passed
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/...` passed
+  notes:
+    - `newRealAppleMailAdapterHarness` remains wired directly to `applemail.NewAdapter` with a real SQLite watermark store.
+    - Diagnostics are sanitized through a shared adapter sanitizer across probe, schema, parser, pagination, and synthetic sync-facing diagnostic surfaces before scan results are returned.
+    - Synthetic fixtures model supported Sonoma and Sequoia layouts using `Envelope Index.sqlite` plus optional sidecars, `fixture.capabilities`, local `Messages/<mailbox>/<source>.emlx` files, and an `apple_mail_diagnostic_inputs` table used only to exercise privacy redaction paths.
+    - The final Phase 6 decision for the Phase 4 bounded-memory soft flag is to keep the approved fixture-level metric proof: acceptance confirms chunks never exceed 100, peak buffered messages is capped at 100, and `LoadedFullMailboxBeforeEmit=false`.
 
 ## Soft Flags
 - type: interpretation

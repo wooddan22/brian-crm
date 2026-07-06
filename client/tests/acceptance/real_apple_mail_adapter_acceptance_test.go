@@ -516,9 +516,12 @@ func TestRealAppleMailAC21PrivacySafeDiagnostics(t *testing.T) {
 	if err != nil && !result.Recoverable {
 		t.Fatalf("Scan() result=%#v error=%v, want nil or recoverable diagnostic outcome", result, err)
 	}
+	if len(result.Diagnostics) == 0 {
+		t.Fatalf("Diagnostics is empty, want sanitized diagnostic evidence")
+	}
 	for _, diagnostic := range result.Diagnostics {
 		assertNoRealAppleMailForbiddenDiagnostics(t, diagnostic)
-		if !strings.Contains(diagnostic, "layout") && !strings.Contains(diagnostic, "schema") && !strings.Contains(diagnostic, "count") && diagnostic != "" {
+		if !strings.Contains(diagnostic, "layout") && !strings.Contains(diagnostic, "schema") && !strings.Contains(diagnostic, "count") && !strings.HasPrefix(diagnostic, "[redacted-") && diagnostic != "" {
 			t.Fatalf("diagnostic = %q, want coarse layout/schema/count facts only", diagnostic)
 		}
 	}
@@ -715,6 +718,7 @@ func createRealAppleMailFixtureSQLite(t *testing.T, path string, fixture realApp
 		`CREATE TABLE apple_mail_fixture_layout (layout TEXT NOT NULL)`,
 		`CREATE TABLE apple_mail_missing_capabilities (capability TEXT NOT NULL)`,
 		`CREATE TABLE apple_mail_source_failures (kind TEXT NOT NULL)`,
+		`CREATE TABLE apple_mail_diagnostic_inputs (diagnostic TEXT NOT NULL)`,
 		`CREATE TABLE mailboxes (ROWID INTEGER PRIMARY KEY, mailbox_id TEXT NOT NULL, url TEXT NOT NULL, role TEXT)`,
 		`CREATE TABLE subjects (ROWID INTEGER PRIMARY KEY, subject TEXT)`,
 		`CREATE TABLE messages (
@@ -739,6 +743,9 @@ func createRealAppleMailFixtureSQLite(t *testing.T, path string, fixture realApp
 	mustRealAppleMailFixtureExec(t, db, `INSERT INTO apple_mail_fixture_layout (layout) VALUES (?)`, fixture.Layout)
 	for _, missing := range fixture.MissingRequiredCapabilities {
 		mustRealAppleMailFixtureExec(t, db, `INSERT INTO apple_mail_missing_capabilities (capability) VALUES (?)`, missing)
+	}
+	for _, diagnostic := range fixture.DiagnosticInputs {
+		mustRealAppleMailFixtureExec(t, db, `INSERT INTO apple_mail_diagnostic_inputs (diagnostic) VALUES (?)`, diagnostic)
 	}
 	switch {
 	case fixture.PermissionDenied:

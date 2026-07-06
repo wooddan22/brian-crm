@@ -240,6 +240,7 @@ type extractionFixture struct {
 	Messages            []extractionMessage
 	MissingCapabilities []string
 	SourceFailureKind   string
+	DiagnosticInputs    []string
 }
 
 type extractionMessage struct {
@@ -276,6 +277,9 @@ func newExtractionSQLiteRoot(t *testing.T, layout string, fixture extractionFixt
 	}
 	if fixture.SourceFailureKind != "" {
 		mustExecArgs(t, db, `INSERT INTO apple_mail_source_failures (kind) VALUES (?)`, fixture.SourceFailureKind)
+	}
+	for _, diagnostic := range fixture.DiagnosticInputs {
+		mustExecArgs(t, db, `INSERT INTO apple_mail_diagnostic_inputs (diagnostic) VALUES (?)`, diagnostic)
 	}
 	for idx, mailbox := range fixture.Mailboxes {
 		mustExecArgs(t, db, `INSERT INTO mailboxes (ROWID, mailbox_id, url, role) VALUES (?, ?, ?, ?)`, idx+1, mailbox.ID, "x-apple-mail://"+mailbox.ID, mailbox.Role)
@@ -321,6 +325,7 @@ func createExtractionSchema(t *testing.T, db *sql.DB) {
 		`CREATE TABLE apple_mail_fixture_layout (layout TEXT NOT NULL)`,
 		`CREATE TABLE apple_mail_missing_capabilities (capability TEXT NOT NULL)`,
 		`CREATE TABLE apple_mail_source_failures (kind TEXT NOT NULL)`,
+		`CREATE TABLE apple_mail_diagnostic_inputs (diagnostic TEXT NOT NULL)`,
 		`CREATE TABLE mailboxes (ROWID INTEGER PRIMARY KEY, mailbox_id TEXT NOT NULL, url TEXT NOT NULL, role TEXT)`,
 		`CREATE TABLE subjects (ROWID INTEGER PRIMARY KEY, subject TEXT)`,
 		`CREATE TABLE messages (

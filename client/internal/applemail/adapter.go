@@ -153,6 +153,7 @@ func (a Adapter) Scan(ctx context.Context, request ScanRequest) (ScanResult, err
 		}
 		return result, err
 	}
+	result.Diagnostics = append(result.Diagnostics, sanitizeDiagnostics(extractFixtureDiagnosticInputs(ctx, mailRoot))...)
 	result.Store = filterStoreForDefaultMailboxScope(store)
 	result.Metadata.Scanned = len(result.Store.Messages)
 	enriched, enrichment := enrichStoreWithMessageFiles(ctx, mailRoot.Path, result.Store, EMLXReader{})
@@ -174,6 +175,7 @@ func (a Adapter) Scan(ctx context.Context, request ScanRequest) (ScanResult, err
 	result.ChunkCursorProposals = chunkPlan.ChunkCursorProposals
 	result.PeakBufferedMessages = chunkPlan.PeakBufferedMessages
 	result.LoadedFullMailboxBeforeEmit = false
+	result.Diagnostics = sanitizeDiagnostics(result.Diagnostics)
 	return result, nil
 }
 
@@ -509,7 +511,7 @@ func sanitizedMessageFileDiagnostics(inputs []string, fallback string) []string 
 	}
 	out := make([]string, 0, len(inputs))
 	for _, input := range inputs {
-		sanitized := sanitizeProbeDiagnostic(input)
+		sanitized := sanitizeDiagnostic(input)
 		if sanitized == "" {
 			continue
 		}

@@ -299,6 +299,22 @@ func extractMessages(ctx context.Context, db *sql.DB) ([]localmail.AppleMailReco
 	return records, nil
 }
 
+func extractFixtureDiagnosticInputs(ctx context.Context, root MailRoot) []string {
+	dbPath, err := envelopeIndexPath(root)
+	if err != nil {
+		return nil
+	}
+	db, err := sql.Open("sqlite3", sqliteReadOnlyDSN(dbPath))
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+	if err := db.PingContext(ctx); err != nil {
+		return nil
+	}
+	return sqliteStrings(ctx, db, `SELECT diagnostic FROM apple_mail_diagnostic_inputs ORDER BY ROWID`)
+}
+
 func envelopeIndexPath(root MailRoot) (string, error) {
 	candidates := []string{
 		filepath.Join(root.Path, "Envelope Index.sqlite"),
@@ -446,6 +462,28 @@ func sqliteStringSet(ctx context.Context, db *sql.DB, query string) map[string]s
 		}
 	}
 	if len(values) == 0 || rows.Err() != nil {
+		return nil
+	}
+	return values
+}
+
+func sqliteStrings(ctx context.Context, db *sql.DB, query string) []string {
+	rows, err := db.QueryContext(ctx, query)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var values []string
+	for rows.Next() {
+		var value sql.NullString
+		if err := rows.Scan(&value); err != nil {
+			return nil
+		}
+		if trimmed := strings.TrimSpace(value.String); trimmed != "" {
+			values = append(values, trimmed)
+		}
+	}
+	if rows.Err() != nil {
 		return nil
 	}
 	return values
@@ -650,16 +688,21 @@ func classifySourceFailure(err error) string {
 }
 
 var (
-	probeBearerTokenPattern = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+`)
-	probePairingPattern     = regexp.MustCompile(`\bPAIR-[A-Za-z0-9._-]+`)
-	probeHeaderPattern      = regexp.MustCompile(`(?im)^(message-id|references|in-reply-to|authorization)\s*:\s*.*$`)
-	probePathPattern        = regexp.MustCompile(`(/Users/[^:\s]+|[^:\s]*/Library/Mail/[^:\s]*)`)
+	diagnosticBearerTokenPattern = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+`)
+	diagnosticPairingPattern     = regexp.MustCompile(`\bPAIR-[A-Za-z0-9._-]+`)
+	diagnosticHeaderLinePattern  = regexp.MustCompile(`(?im)^(message-id|references|in-reply-to|authorization)\s*:\s*.*$`)
+	diagnosticHeaderTextPattern  = regexp.MustCompile(`(?i)\b(message-id|references|in-reply-to|authorization)\s*:\s*[^\s]+`)
+	diagnosticPathPattern        = regexp.MustCompile(`(/Users/[^:\s]+|/private/[^:\s]+|/tmp/[^:\s]+|[^:\s]*/Library/Mail/[^:\s]*)`)
 )
 
 func sanitizeProbeDiagnostics(inputs []string) []string {
+	return sanitizeDiagnostics(inputs)
+}
+
+func sanitizeDiagnostics(inputs []string) []string {
 	out := make([]string, 0, len(inputs))
 	for _, input := range inputs {
-		sanitized := sanitizeProbeDiagnostic(input)
+		sanitized := sanitizeDiagnostic(input)
 		if sanitized != "" {
 			out = append(out, sanitized)
 		}
@@ -668,6 +711,10 @@ func sanitizeProbeDiagnostics(inputs []string) []string {
 }
 
 func sanitizeProbeDiagnostic(input string) string {
+	return sanitizeDiagnostic(input)
+}
+
+func sanitizeDiagnostic(input string) string {
 	sanitized := strings.TrimSpace(input)
 	if sanitized == "" {
 		return ""
@@ -676,9 +723,10 @@ func sanitizeProbeDiagnostic(input string) string {
 	if strings.Contains(lowered, "body") || strings.Contains(lowered, "secret") || strings.Contains(lowered, "customer") {
 		return "[redacted-mail-content]"
 	}
-	sanitized = probePathPattern.ReplaceAllString(sanitized, "[redacted-path]")
-	sanitized = probeHeaderPattern.ReplaceAllString(sanitized, "[redacted-header]")
-	sanitized = probeBearerTokenPattern.ReplaceAllString(sanitized, "[redacted-token]")
-	sanitized = probePairingPattern.ReplaceAllString(sanitized, "[redacted-pairing-code]")
+	sanitized = diagnosticPathPattern.ReplaceAllString(sanitized, "[redacted-path]")
+	sanitized = diagnosticHeaderLinePattern.ReplaceAllString(sanitized, "[redacted-header]")
+	sanitized = diagnosticHeaderTextPattern.ReplaceAllString(sanitized, "[redacted-header]")
+	sanitized = diagnosticBearerTokenPattern.ReplaceAllString(sanitized, "[redacted-token]")
+	sanitized = diagnosticPairingPattern.ReplaceAllString(sanitized, "[redacted-pairing-code]")
 	return strings.TrimSpace(sanitized)
 }
