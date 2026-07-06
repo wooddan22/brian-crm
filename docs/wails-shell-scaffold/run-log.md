@@ -174,3 +174,24 @@
 ## Hard ejects
 
 ## Stage 6 integration verification
+- Date: 2026-07-06
+- Full Wails acceptance suite:
+  - `GOCACHE=/private/tmp/brian-crm-go-build WAILS_SHELL_SCAFFOLD_ACCEPTANCE=1 go test -v ./client/tests/acceptance -run WailsShell`: passing.
+  - AC-3 through AC-9 passed through the final scenario runner.
+  - AC-1 and AC-2 skipped in the automated acceptance harness only because the installed global Wails CLI is `v2.7.1`, older than project module `v2.13.0`.
+- Full client suite:
+  - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/...`: passing.
+- Server regression suite:
+  - `GOCACHE=/private/tmp/brian-crm-go-build go test ./server/...`: passing.
+- Frontend verification:
+  - `npm run test` in `client/desktop/frontend`: passing.
+  - `npm run build` in `client/desktop/frontend`: passing.
+- Matching Wails CLI verification:
+  - `go run github.com/wailsapp/wails/v2/cmd/wails@v2.13.0 build` in `client/desktop`: passing; produced `client/desktop/build/bin/Local Sync Utility.app/Contents/MacOS/Local Sync Utility`.
+  - Bounded `go run github.com/wailsapp/wails/v2/cmd/wails@v2.13.0 dev` in `client/desktop`: generated bindings, installed dependencies, compiled frontend, compiled application, packaged, self-signed, served assets from `http://localhost:34116`, used Wails dev server `http://localhost:34115`, and exited cleanly after Ctrl-C. No binding argument errors were observed.
+- Exploratory checks:
+  - Verified the real Wails dev probe after correcting public bound-method signatures so JavaScript no longer calls context-taking Go methods.
+  - Verified frontend build after dependency installation and strict TypeScript fixes.
+  - Verified source inspection still excludes CRM/auth UI terms while ignoring third-party generated Wails runtime false positives.
+- Handoff overview:
+  - `docs/wails-shell-scaffold/handoff-overview.md`
