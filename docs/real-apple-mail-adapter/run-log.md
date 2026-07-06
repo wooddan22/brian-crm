@@ -104,6 +104,27 @@
   notes:
     - `RecordChunkPlanner` now normalizes empty, negative, and over-limit batch sizes to a hard cap of 100, emits bounded record chunks in iterator order, records peak buffered messages, and attaches one cursor proposal per chunk based on that chunk's last emitted record.
     - `Adapter.Scan` now exposes chunk records, per-chunk cursor proposals, peak-buffer metrics, and `LoadedFullMailboxBeforeEmit=false` while preserving the scan-level cursor proposal that can advance past deterministic item-level failures.
+- phase: Phase 5 - Sync Chunk Integration And Watermark Safety
+  status: complete
+  date: 2026-07-06
+  acs_closed: AC-15, AC-19, AC-20
+  partial_acs: AC-21
+  reinforced:
+    - AC-18
+  tests_added:
+    - `client/internal/applemail/sync_phase5_test.go`: record-chunk-to-reader message conversion with cursor proposal preservation, adapter sync advancement for `created`, `duplicate`, and `quarantined_safe`, request failure and unsafe item no-advance behavior, and durable no-advance confirmation for unsupported, permission denied, and locked/busy scans.
+  acceptance_switched_on:
+    - AC-19: `TestRealAppleMailAC19SafeWatermarkAdvancement`
+    - AC-20: `TestRealAppleMailAC20UnsafeOutcomeDoesNotAdvance`
+  verification:
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/applemail -count=1` passed
+    - `GOCACHE=/private/tmp/brian-crm-go-build REAL_APPLE_MAIL_ADAPTER_ACCEPTANCE=1 go test ./client/tests/acceptance -run 'TestRealAppleMailAC(19SafeWatermarkAdvancement|20UnsafeOutcomeDoesNotAdvance)$' -count=1` passed
+    - `GOCACHE=/private/tmp/brian-crm-go-build REAL_APPLE_MAIL_ADAPTER_ACCEPTANCE=1 go test ./client/tests/acceptance -run TestRealAppleMail -count=1` passed; 23/23 top-level Real Apple Mail Adapter AC tests passed, 0 skipped.
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/applemail ./client/tests/acceptance -count=1` passed
+  notes:
+    - `Adapter.RunSyncChunk` now delegates to the existing Apple Mail sync chunk boundary, preserving the previous cursor on context failure, mapping adapter cloud outcomes into sync outcomes, and using the durable watermark store supplied to `NewAdapter`.
+    - Adapter-level `quarantined_safe` outcomes are passed through as safe invalid/quarantine records so durable progress can advance only after the watermark store receives matching quarantine evidence.
+    - Source account and mailbox stream propagation remains aligned with existing sync behavior: the source account is inferred from normalized messages and the mailbox stream from the proposed or previous cursor.
 
 ## Soft Flags
 - type: interpretation

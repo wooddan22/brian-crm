@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"salesdeal/client/internal/localmail"
+	clientsync "salesdeal/client/internal/sync"
 	"salesdeal/client/internal/watermark"
 )
 
@@ -195,9 +196,90 @@ func (a Adapter) DiscoverAndScan(ctx context.Context, request DiscoverRequest) (
 // Implementations must advance durable progress only for safe item outcomes.
 func (a Adapter) RunSyncChunk(ctx context.Context, request SyncChunkRequest) (SyncChunkResult, error) {
 	if err := ctx.Err(); err != nil {
-		return SyncChunkResult{}, err
+		return SyncChunkResult{Cursor: request.PreviousCursor}, err
 	}
-	return SyncChunkResult{}, ErrNotImplemented
+	outcome, quarantines := syncCloudOutcomeForAdapter(request.Messages, request.Cloud)
+	result, err := clientsync.RunAppleMailSyncChunk(ctx, clientsync.AppleMailSyncChunkRequest{
+		Store:          a.WatermarkStore,
+		Messages:       request.Messages,
+		PreviousCursor: request.PreviousCursor,
+		ProposedCursor: request.ProposedCursor,
+		Cloud:          outcome,
+		Quarantines:    quarantines,
+	})
+	return SyncChunkResult{
+		WatermarkAdvanced: result.WatermarkAdvanced,
+		Cursor:            result.Cursor,
+	}, err
+}
+
+type syncRecordChunkPayload struct {
+	Messages       []localmail.Message
+	ProposedCursor localmail.AppleMailCursor
+}
+
+func syncPayloadForRecordChunk(ctx context.Context, chunk RecordChunk, proposal localmail.AppleMailCursor) (syncRecordChunkPayload, error) {
+	scan, err := (localmail.AppleMailReader{}).Scan(ctx, localmail.AppleMailScanRequest{
+		Store: localmail.AppleMailStore{
+			Layout:   "macos15-sequoia",
+			Messages: append([]localmail.AppleMailRecord(nil), chunk.Records...),
+		},
+		BatchSize: len(chunk.Records),
+	})
+	if err != nil {
+		return syncRecordChunkPayload{}, err
+	}
+	return syncRecordChunkPayload{
+		Messages:       scan.Messages,
+		ProposedCursor: proposal,
+	}, nil
+}
+
+func syncCloudOutcomeForAdapter(messages []localmail.Message, outcome CloudOutcome) (clientsync.AppleMailCloudOutcome, []watermark.QuarantineRecord) {
+	converted := clientsync.AppleMailCloudOutcome{RequestErr: outcome.RequestErr}
+	var quarantines []watermark.QuarantineRecord
+	for _, result := range outcome.ItemResults {
+		convertedResult := clientsync.AppleMailItemResult{
+			SourceMessageID: result.SourceMessageID,
+			Result:          result.Result,
+		}
+		if result.Result == "quarantined_safe" {
+			convertedResult.Result = string(watermark.ItemResultInvalid)
+			quarantines = append(quarantines, adapterQuarantineRecord(messages, result.SourceMessageID))
+		}
+		converted.ItemResults = append(converted.ItemResults, convertedResult)
+	}
+	return converted, quarantines
+}
+
+func adapterQuarantineRecord(messages []localmail.Message, sourceMessageID string) watermark.QuarantineRecord {
+	return watermark.QuarantineRecord{
+		SourceMessageID:   sourceMessageID,
+		SourceIdentity:    adapterSourceIdentityForMessage(messages, sourceMessageID),
+		ValidationDetails: "adapter_quarantined_safe",
+		Diagnostics:       "apple_mail quarantined item accepted as safe",
+	}
+}
+
+func adapterSourceIdentityForMessage(messages []localmail.Message, sourceMessageID string) string {
+	for _, message := range messages {
+		if message.SourceMessageID != sourceMessageID {
+			continue
+		}
+		parts := []string{"apple_mail"}
+		if strings.TrimSpace(message.SourceAccount) != "" {
+			parts = append(parts, strings.TrimSpace(message.SourceAccount))
+		}
+		if strings.TrimSpace(message.SourceMailbox) != "" {
+			parts = append(parts, strings.TrimSpace(message.SourceMailbox))
+		}
+		parts = append(parts, strings.TrimSpace(sourceMessageID))
+		return strings.Join(parts, ":")
+	}
+	if strings.TrimSpace(sourceMessageID) == "" {
+		return "apple_mail:unknown"
+	}
+	return "apple_mail:" + strings.TrimSpace(sourceMessageID)
 }
 
 func resolveDiscoverRoot(request DiscoverRequest) (string, error) {
