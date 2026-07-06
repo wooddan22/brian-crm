@@ -67,6 +67,21 @@
     - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/wailsshell ./client/tests/acceptance`: passing.
     - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/...`: passing.
     - Frontend TypeScript/build check: not run because `client/desktop/frontend` has no installed dependencies or local build path available without package installation.
+- Phase 5 - Acceptance Harness And Wails Environment Verification: COMPLETE
+  - Implemented `wailsshell.RunScenario` over the real desktop project root, frontend source inspection, native runtime, Wails-bound presenter facade, delegation observer, failure injection, diagnostics aggregation, and manual-sync counters.
+  - Added explicit external prerequisite handling for AC-1 and AC-2: the runner verifies in-process startup/frontend/binding surfaces first, then reports a documented skip if macOS, Wails CLI, or installed frontend dependencies are unavailable.
+  - Added deterministic Wails command seams for `wails build` app-bundle checks and bounded `wails dev` probes when prerequisites are present.
+  - Wired the acceptance harness to skip only AC-1/AC-2 for external Wails/macOS prerequisite evidence; AC-3 through AC-9 now run through the scenario runner.
+  - Acceptance switched on: AC-3, AC-4, AC-5, AC-6, AC-7, AC-8, AC-9. AC-1 and AC-2 remain prerequisite-gated because frontend dependencies are not installed.
+  - AC-3, AC-4, AC-5, AC-6, AC-7, AC-8, and AC-9 closed through the final acceptance scenario runner.
+  - AC-1 and AC-2 advanced to explicit prerequisite skip/not-verified evidence; they are not marked verified because real `wails dev` and `wails build` did not run.
+  - Verification:
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/wailsshell -run 'TestRunScenario'`: passing.
+    - `GOCACHE=/private/tmp/brian-crm-go-build WAILS_SHELL_SCAFFOLD_ACCEPTANCE=1 go test ./client/tests/acceptance -run WailsShell -v`: passing with `TestWailsShellAC1WailsDevOpens` and `TestWailsShellAC2WailsBuildProducesMacOSApp` skipped for `frontend dependencies are not installed; running Wails would require package installation`; AC-3 through AC-9 passed.
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/internal/wailsshell ./client/tests/acceptance`: passing.
+    - `GOCACHE=/private/tmp/brian-crm-go-build go test ./client/...`: passing.
+    - Wails CLI prerequisite check: `which wails` found `/Users/danielwood/go/bin/wails`.
+    - Frontend dependency prerequisite check: `test -d client/desktop/frontend/node_modules` failed; `wails build`, bounded `wails dev`, and frontend TypeScript/build verification were not run because they would require package installation.
 
 ## Soft flags
 - type: unverified
@@ -79,6 +94,11 @@
   what: Frontend TypeScript/build verification was not run after redaction source edits.
   why: `client/desktop/frontend` still has no installed dependencies or local build path available without network/package installation.
   check: Run the frontend TypeScript/build command after dependencies are installed by the Wails/frontend build path in Phase 5.
+- type: unverified
+  phase: Phase 5
+  what: AC-1, AC-2, frontend TypeScript/build verification, `wails build`, and bounded `wails dev` were not run.
+  why: Wails CLI is installed, but `client/desktop/frontend/node_modules` is absent, so running Wails/frontend commands would require package installation.
+  check: Install frontend dependencies for `client/desktop/frontend`, then run the frontend build, `cd client/desktop && wails build`, and a bounded `wails dev` probe.
 
 ## Hard ejects
 

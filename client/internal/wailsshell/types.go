@@ -32,6 +32,8 @@ type Scenario struct {
 type Outcome struct {
 	CommandStarted         bool
 	CommandExitedCleanly   bool
+	PrerequisiteSkipped    bool
+	PrerequisiteReason     string
 	AppWindowOpened        bool
 	MacOSAppBundlePath     string
 	RenderedTexts          []string

@@ -42,6 +42,8 @@ type wailsShellScenario struct {
 type wailsShellOutcome struct {
 	CommandStarted         bool
 	CommandExitedCleanly   bool
+	PrerequisiteSkipped    bool
+	PrerequisiteReason     string
 	AppWindowOpened        bool
 	MacOSAppBundlePath     string
 	RenderedTexts          []string
@@ -73,6 +75,7 @@ func TestWailsShellAC1WailsDevOpens(t *testing.T) {
 		Action:      wailsShellActionDev,
 		DesktopRoot: "client/desktop",
 	})
+	skipWailsShellExternalPrerequisite(t, outcome)
 
 	if !outcome.CommandStarted || !outcome.AppWindowOpened {
 		t.Fatalf("dev command started=%v window opened=%v, want wails dev to open the desktop app", outcome.CommandStarted, outcome.AppWindowOpened)
@@ -93,6 +96,7 @@ func TestWailsShellAC2WailsBuildProducesMacOSApp(t *testing.T) {
 		Action:      wailsShellActionBuild,
 		DesktopRoot: "client/desktop",
 	})
+	skipWailsShellExternalPrerequisite(t, outcome)
 
 	if !outcome.CommandStarted || !outcome.CommandExitedCleanly {
 		t.Fatalf("build command started=%v clean=%v, want successful wails build", outcome.CommandStarted, outcome.CommandExitedCleanly)
@@ -283,6 +287,13 @@ func mustRunWailsShellScenario(t *testing.T, scenario wailsShellScenario) wailsS
 	return outcome
 }
 
+func skipWailsShellExternalPrerequisite(t *testing.T, outcome wailsShellOutcome) {
+	t.Helper()
+	if outcome.PrerequisiteSkipped {
+		t.Skipf("external Wails/macOS prerequisite not verified: %s", outcome.PrerequisiteReason)
+	}
+}
+
 func runWailsShellScenario(scenario wailsShellScenario) (wailsShellOutcome, error) {
 	outcome, err := wailsshell.RunScenario(wailsShellScenarioToScaffold(scenario))
 	return wailsShellOutcomeFromScaffold(outcome), err
@@ -305,6 +316,8 @@ func wailsShellOutcomeFromScaffold(outcome wailsshell.Outcome) wailsShellOutcome
 	return wailsShellOutcome{
 		CommandStarted:         outcome.CommandStarted,
 		CommandExitedCleanly:   outcome.CommandExitedCleanly,
+		PrerequisiteSkipped:    outcome.PrerequisiteSkipped,
+		PrerequisiteReason:     outcome.PrerequisiteReason,
 		AppWindowOpened:        outcome.AppWindowOpened,
 		MacOSAppBundlePath:     outcome.MacOSAppBundlePath,
 		RenderedTexts:          append([]string(nil), outcome.RenderedTexts...),
