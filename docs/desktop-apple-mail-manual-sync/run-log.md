@@ -25,6 +25,14 @@
   verification: `go test ./internal/manualsync ./internal/wailsshell ./internal/syncengine` passed; `DESKTOP_APPLE_MAIL_MANUAL_SYNC_ACCEPTANCE=1 go test ./tests/acceptance -run 'DesktopAppleMailManualSyncAC(2|3|4|13)'` passed; `DESKTOP_APPLE_MAIL_MANUAL_SYNC_ACCEPTANCE=1 go test ./...` passed all non-manual-sync packages with AC-1 and later ACs still pending/failing for Phase 3+ behavior.
   deviations: none
   commit: b8a99bf Implement manual sync production source wiring
+- phase: Phase 3 - Happy Path Scan, Upload, Chunking, And No-op
+  status: complete
+  built: Manual Sync Apple Mail happy-path runner, eligible stream attempts, cloud upload requests, per-chunk cursor advancement, no-message success, batch limit, and adapter memory telemetry.
+  tests_added: client/internal/manualsync/apple_mail_source_runner_phase3_test.go.
+  acceptance: AC-1, AC-5, AC-9, AC-11, AC-15, and AC-16 verified.
+  verification: `go test ./internal/manualsync ./internal/applemail ./internal/cloudsync ./internal/watermark` passed; precise Phase 3 acceptance subset passed; `DESKTOP_APPLE_MAIL_MANUAL_SYNC_ACCEPTANCE=1 go test ./...` passed all non-manual-sync packages with Phase 4 and Phase 5 ACs still failing for their planned behavior.
+  deviations: used precise acceptance test names for verification because a numeric alternation also matched later AC-10/AC-12/AC-14/AC-17/AC-19 tests.
+  commit: e3c4c37 Implement manual sync happy path uploads
 
 ## Soft Flags
 - type: interface-fix
