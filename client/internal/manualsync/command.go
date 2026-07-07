@@ -3,7 +3,9 @@ package manualsync
 import (
 	"context"
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
 
 	"salesdeal/client/internal/cloudsync"
 	"salesdeal/client/internal/syncengine"
@@ -270,9 +272,18 @@ type AppleMailDiscoverRequest struct {
 // AppleMailScanResult is the runner-facing projection of adapter scan output.
 type AppleMailScanResult struct {
 	Streams                     []Stream
+	Chunks                      []AppleMailMessageChunk
 	Diagnostics                 []string
 	PeakBufferedMessages        int
 	LoadedFullMailboxBeforeEmit bool
+}
+
+// AppleMailMessageChunk is one bounded adapter-produced group of normalized
+// Apple Mail messages and the cursor proposal that becomes safe after upload.
+type AppleMailMessageChunk struct {
+	StreamID       string
+	Messages       []cloudsync.Message
+	ProposedCursor watermark.CursorEnvelope
 }
 
 // CloudSyncRunner uploads normalized source-stream messages and manages cloud
@@ -292,6 +303,196 @@ func (r AppleMailSourceRunner) Name() syncengine.SourceName {
 }
 
 // RunSource executes one Apple Mail source run.
-func (r AppleMailSourceRunner) RunSource(context.Context, syncengine.SourceRunRequest) (syncengine.SourceRunResult, error) {
-	return syncengine.SourceRunResult{}, ErrNotImplemented
+func (r AppleMailSourceRunner) RunSource(ctx context.Context, _ syncengine.SourceRunRequest) (syncengine.SourceRunResult, error) {
+	if r.Deps.Adapter == nil || r.Deps.CloudSync == nil || r.Deps.APIURLProvider == nil || r.Deps.TokenProvider == nil {
+		return syncengine.SourceRunResult{}, ErrNotImplemented
+	}
+
+	apiURL, err := r.Deps.APIURLProvider.APIBaseURL(ctx)
+	if err != nil {
+		return syncengine.SourceRunResult{}, err
+	}
+	deviceToken, err := r.Deps.TokenProvider.DeviceToken()
+	if err != nil {
+		return syncengine.SourceRunResult{}, err
+	}
+
+	scan, err := r.Deps.Adapter.DiscoverAndScan(ctx, AppleMailDiscoverRequest{BatchSize: cloudsync.MaxBatchSize})
+	if err != nil {
+		return syncengine.SourceRunResult{}, err
+	}
+
+	result := syncengine.SourceRunResult{
+		Summary: syncengine.SourceSummary{
+			Name:   syncengine.SourceAppleMail,
+			Status: syncengine.SourceSucceeded,
+		},
+	}
+	eligible := eligibleStreamSet(scan.Streams)
+	chunksByStream := chunksForEligibleStreams(scan.Chunks, eligible)
+	if len(chunksByStream) == 0 {
+		result.Summary.Diagnostic = "No new Apple Mail messages to sync"
+		return result, nil
+	}
+
+	var latestWatermark watermark.CursorEnvelope
+	for _, stream := range scan.Streams {
+		if !stream.Eligible {
+			continue
+		}
+		for _, chunk := range chunksByStream[stream.ID] {
+			if err := ctx.Err(); err != nil {
+				return result, err
+			}
+			normalized := messagesWithChunkCursor(chunk)
+			for _, batch := range splitCloudMessages(normalized, cloudsync.MaxBatchSize) {
+				sourceStream := sourceStreamForBatch(stream.ID, batch)
+				initialCursor, err := r.initialCursor(ctx, sourceStream)
+				if err != nil {
+					return result, err
+				}
+				cloudResult, err := r.Deps.CloudSync.Run(ctx, cloudsync.RunRequest{
+					APIBaseURL:    apiURL,
+					DeviceToken:   deviceToken,
+					BatchSize:     cloudsync.MaxBatchSize,
+					SourceStream:  sourceStream,
+					InitialCursor: initialCursor,
+					Messages:      batch,
+				})
+				if err != nil {
+					result.Summary.Status = syncengine.SourceFailed
+					return result, err
+				}
+				result.Attempted += cloudResult.Progress.Attempted
+				result.Created += cloudResult.Progress.Created
+				result.Duplicate += cloudResult.Progress.Duplicate
+				result.Invalid += cloudResult.Progress.Invalid
+				result.Quarantined += cloudResult.Progress.Quarantined
+				result.Errors += cloudResult.Progress.Error
+				result.RequiresUserAction = result.RequiresUserAction || cloudResult.RequiresUserAction
+				result.RetryEligibleWork = append(result.RetryEligibleWork, cloudResult.PendingSourceMessageIDs...)
+				if cloudResult.Watermark.Version != 0 {
+					latestWatermark = cloudResult.Watermark
+				}
+			}
+		}
+	}
+	if latestWatermark.Version != 0 {
+		result.DurableWatermark = displayCursor(latestWatermark)
+	}
+	if scan.PeakBufferedMessages > 0 || scan.LoadedFullMailboxBeforeEmit {
+		result.Summary.Diagnostic = streamingTelemetry(scan)
+	}
+	return result, nil
+}
+
+func (r AppleMailSourceRunner) initialCursor(ctx context.Context, stream watermark.SourceStream) (watermark.CursorEnvelope, error) {
+	readerInitial := initialAppleMailCursor(stream)
+	if r.Deps.WatermarkStore == nil {
+		return readerInitial, nil
+	}
+	return r.Deps.WatermarkStore.InitialCursor(ctx, stream, readerInitial)
+}
+
+func eligibleStreamSet(streams []Stream) map[string]bool {
+	eligible := make(map[string]bool, len(streams))
+	for _, stream := range streams {
+		if stream.Eligible {
+			eligible[stream.ID] = true
+		}
+	}
+	return eligible
+}
+
+func chunksForEligibleStreams(chunks []AppleMailMessageChunk, eligible map[string]bool) map[string][]AppleMailMessageChunk {
+	out := make(map[string][]AppleMailMessageChunk)
+	for _, chunk := range chunks {
+		if !eligible[chunk.StreamID] || len(chunk.Messages) == 0 {
+			continue
+		}
+		out[chunk.StreamID] = append(out[chunk.StreamID], chunk)
+	}
+	return out
+}
+
+func messagesWithChunkCursor(chunk AppleMailMessageChunk) []cloudsync.Message {
+	messages := append([]cloudsync.Message(nil), chunk.Messages...)
+	for i := range messages {
+		if messages[i].ProposedCursor.Version == 0 {
+			messages[i].ProposedCursor = chunk.ProposedCursor
+		}
+	}
+	return messages
+}
+
+func splitCloudMessages(messages []cloudsync.Message, batchSize int) [][]cloudsync.Message {
+	if batchSize <= 0 || batchSize > cloudsync.MaxBatchSize {
+		batchSize = cloudsync.MaxBatchSize
+	}
+	batches := make([][]cloudsync.Message, 0, (len(messages)+batchSize-1)/batchSize)
+	for start := 0; start < len(messages); start += batchSize {
+		end := start + batchSize
+		if end > len(messages) {
+			end = len(messages)
+		}
+		batches = append(batches, append([]cloudsync.Message(nil), messages[start:end]...))
+	}
+	return batches
+}
+
+func sourceStreamForBatch(streamID string, messages []cloudsync.Message) watermark.SourceStream {
+	stream := watermark.SourceStream{
+		SourceSystem:   string(syncengine.SourceAppleMail),
+		SourceAccount:  "default",
+		SourceStreamID: strings.TrimSpace(streamID),
+	}
+	if len(messages) == 0 {
+		return stream
+	}
+	message := messages[0].LocalMessage
+	if strings.TrimSpace(message.SourceAccount) != "" {
+		stream.SourceAccount = strings.TrimSpace(message.SourceAccount)
+	}
+	if strings.TrimSpace(message.SourceMailbox) != "" {
+		stream.SourceStreamID = strings.TrimSpace(message.SourceMailbox)
+	}
+	return stream
+}
+
+func initialAppleMailCursor(stream watermark.SourceStream) watermark.CursorEnvelope {
+	mailboxID := strings.TrimSpace(stream.SourceStreamID)
+	if mailboxID == "" {
+		mailboxID = "default"
+	}
+	return watermark.CursorEnvelope{
+		Version:      1,
+		SourceSystem: string(syncengine.SourceAppleMail),
+		Values: map[string]string{
+			"mailbox_id":             mailboxID,
+			"highest_rowid":          "0",
+			"last_source_timestamp":  time.Unix(0, 0).UTC().Format(time.RFC3339Nano),
+			"tie_breaker_message_id": "initial",
+			"label":                  "cursor-000",
+		},
+	}
+}
+
+func displayCursor(cursor watermark.CursorEnvelope) string {
+	if cursor.Values != nil {
+		if label := strings.TrimSpace(cursor.Values["label"]); label != "" {
+			return label
+		}
+		if rowID := strings.TrimSpace(cursor.Values["highest_rowid"]); rowID != "" {
+			return "cursor-" + rowID
+		}
+	}
+	return strconv.Itoa(cursor.Version)
+}
+
+func streamingTelemetry(scan AppleMailScanResult) string {
+	loaded := "false"
+	if scan.LoadedFullMailboxBeforeEmit {
+		loaded = "true"
+	}
+	return "Apple Mail streaming telemetry: peak_buffered_messages=" + strconv.Itoa(scan.PeakBufferedMessages) + " loaded_full_mailbox_before_emit=" + loaded
 }

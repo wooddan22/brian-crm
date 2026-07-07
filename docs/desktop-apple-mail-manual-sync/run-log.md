@@ -37,5 +37,10 @@
   what: Extended manualsync.AppleMailSourceDependencies with API URL and token provider seams.
   why: Phase 2 wiring must carry production API URL config and token-store dependencies to the Apple Mail source-runner boundary without starting scan/upload behavior.
   check: Confirm Phase 3 runner execution consumes these seams for upload requests instead of adding a second config/token path.
+- type: interface-fix
+  phase: Phase 3 - Happy Path Scan, Upload, Chunking, And No-op
+  what: Extended manualsync.AppleMailScanResult with runner-facing AppleMailMessageChunk payloads and cursor proposals.
+  why: Phase 3 must convert adapter chunks into cloudsync messages with per-chunk cursor proposals; the Phase 2 projection only exposed stream IDs and telemetry.
+  check: Confirm Phase 4 failure handling reuses these chunks without widening the adapter contract again.
 
 ## Hard Ejects

@@ -3,9 +3,12 @@ package manualsync
 import (
 	"context"
 	"errors"
+	"strconv"
+	"time"
 
 	"salesdeal/client/internal/applemail"
 	"salesdeal/client/internal/cloudsync"
+	"salesdeal/client/internal/localmail"
 	"salesdeal/client/internal/syncengine"
 	"salesdeal/client/internal/watermark"
 )
@@ -114,12 +117,104 @@ func (a ProductionAppleMailAdapter) DiscoverAndScan(ctx context.Context, request
 	for _, id := range result.ScannedMailboxIDs {
 		streams = append(streams, Stream{ID: id, Eligible: true})
 	}
+	chunks := appleMailChunksForManualSync(result)
 	return AppleMailScanResult{
 		Streams:                     streams,
+		Chunks:                      chunks,
 		Diagnostics:                 append([]string(nil), result.Diagnostics...),
 		PeakBufferedMessages:        result.PeakBufferedMessages,
 		LoadedFullMailboxBeforeEmit: result.LoadedFullMailboxBeforeEmit,
 	}, err
+}
+
+func appleMailChunksForManualSync(result applemail.ScanResult) []AppleMailMessageChunk {
+	if len(result.Messages) == 0 {
+		return nil
+	}
+	chunks := make([]AppleMailMessageChunk, 0, len(result.Chunks))
+	offset := 0
+	for i, recordChunk := range result.Chunks {
+		if offset >= len(result.Messages) {
+			break
+		}
+		size := len(recordChunk.Records)
+		if size <= 0 {
+			continue
+		}
+		end := offset + size
+		if end > len(result.Messages) {
+			end = len(result.Messages)
+		}
+		proposed := watermark.CursorEnvelope{}
+		if i < len(result.ChunkCursorProposals) {
+			proposed = appleMailCursorEnvelopeForManualSync(result.ChunkCursorProposals[i])
+		}
+		messages := cloudMessagesForManualSync(result.Messages[offset:end], proposed)
+		chunks = append(chunks, AppleMailMessageChunk{
+			StreamID:       streamIDForManualSyncChunk(messages, proposed),
+			Messages:       messages,
+			ProposedCursor: proposed,
+		})
+		offset = end
+	}
+	if len(chunks) == 0 && len(result.Messages) > 0 {
+		proposed := appleMailCursorEnvelopeForManualSync(result.CursorProposal)
+		messages := cloudMessagesForManualSync(result.Messages, proposed)
+		chunks = append(chunks, AppleMailMessageChunk{
+			StreamID:       streamIDForManualSyncChunk(messages, proposed),
+			Messages:       messages,
+			ProposedCursor: proposed,
+		})
+	}
+	return chunks
+}
+
+func cloudMessagesForManualSync(messages []localmail.Message, proposed watermark.CursorEnvelope) []cloudsync.Message {
+	out := make([]cloudsync.Message, 0, len(messages))
+	for _, message := range messages {
+		out = append(out, cloudsync.Message{
+			LocalMessage:    message,
+			ClientMessageID: message.ClientMessageID,
+			SourceMessageID: message.SourceMessageID,
+			ProposedCursor:  proposed,
+		})
+	}
+	return out
+}
+
+func streamIDForManualSyncChunk(messages []cloudsync.Message, proposed watermark.CursorEnvelope) string {
+	if len(messages) > 0 && messages[0].LocalMessage.SourceMailbox != "" {
+		return messages[0].LocalMessage.SourceMailbox
+	}
+	if proposed.Values != nil {
+		return proposed.Values["mailbox_id"]
+	}
+	return ""
+}
+
+func appleMailCursorEnvelopeForManualSync(cursor localmail.AppleMailCursor) watermark.CursorEnvelope {
+	timestamp := cursor.LastSourceTimestamp
+	if timestamp.IsZero() {
+		timestamp = time.Unix(0, 0).UTC()
+	}
+	mailboxID := cursor.MailboxID
+	if mailboxID == "" {
+		mailboxID = "default"
+	}
+	tieBreaker := cursor.TieBreakerMessageID
+	if tieBreaker == "" {
+		tieBreaker = "initial"
+	}
+	return watermark.CursorEnvelope{
+		Version:      1,
+		SourceSystem: string(syncengine.SourceAppleMail),
+		Values: map[string]string{
+			"mailbox_id":             mailboxID,
+			"highest_rowid":          strconv.FormatInt(cursor.HighestRowID, 10),
+			"last_source_timestamp":  timestamp.UTC().Format(time.RFC3339Nano),
+			"tie_breaker_message_id": tieBreaker,
+		},
+	}
 }
 
 func productionAppleMailWiring(deps ProductionAppleMailSourceDependencies) Wiring {
