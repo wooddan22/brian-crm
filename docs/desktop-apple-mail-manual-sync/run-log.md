@@ -33,6 +33,14 @@
   verification: `go test ./internal/manualsync ./internal/applemail ./internal/cloudsync ./internal/watermark` passed; precise Phase 3 acceptance subset passed; `DESKTOP_APPLE_MAIL_MANUAL_SYNC_ACCEPTANCE=1 go test ./...` passed all non-manual-sync packages with Phase 4 and Phase 5 ACs still failing for their planned behavior.
   deviations: used precise acceptance test names for verification because a numeric alternation also matched later AC-10/AC-12/AC-14/AC-17/AC-19 tests.
   commit: e3c4c37 Implement manual sync happy path uploads
+- phase: Phase 4 - Failure Isolation, Cloud Retry Safety, And Cancellation
+  status: complete
+  built: Stream-local partial failure handling, unauthorized stop state, bounded retry preservation, unsafe chunk watermark protection, retry-eligible work reporting, and cancellation-safe stopping.
+  tests_added: client/internal/manualsync/apple_mail_source_runner_phase4_test.go.
+  acceptance: AC-6, AC-7, AC-8, AC-10, and AC-19 verified.
+  verification: `go test ./internal/manualsync ./internal/cloudsync ./internal/syncengine ./internal/watermark` passed; Phase 4 acceptance subset passed; `DESKTOP_APPLE_MAIL_MANUAL_SYNC_ACCEPTANCE=1 go test ./...` passed all non-manual-sync packages with only AC-12, AC-14, and AC-17 still failing for Phase 5 progress/history behavior.
+  deviations: none
+  commit: 20f14b7 Implement manual sync failure isolation
 
 ## Soft Flags
 - type: interface-fix
