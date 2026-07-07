@@ -17,6 +17,14 @@
   verification: `DESKTOP_APPLE_MAIL_MANUAL_SYNC_ACCEPTANCE=1 go test ./tests/acceptance -run 'DesktopAppleMailManualSyncAC(2|3|13)'` passed; `go test ./internal/manualsync ./internal/appshell ./internal/appui ./internal/wailsshell` passed; `DESKTOP_APPLE_MAIL_MANUAL_SYNC_ACCEPTANCE=1 go test ./...` passed all non-manual-sync packages with later ACs still failing on `manualsync.ErrNotImplemented`.
   deviations: none
   commit: 5f04fc9 Implement manual sync readiness gates
+- phase: Phase 2 - Production Apple Mail Source Runner Wiring
+  status: complete
+  built: Production wiring evidence, Apple Mail source runner construction through `syncengine.NewAppleMailSourceAdapter`, and bootstrap/manual-sync dependency seams for API URL, token provider, cloud client, Apple Mail adapter, and durable watermark store.
+  tests_added: client/internal/manualsync/production_wiring_test.go; Phase 2 cases in client/internal/wailsshell/bootstrap_test.go.
+  acceptance: AC-4 verified; AC-1 advanced to later-phase scan/upload assertions.
+  verification: `go test ./internal/manualsync ./internal/wailsshell ./internal/syncengine` passed; `DESKTOP_APPLE_MAIL_MANUAL_SYNC_ACCEPTANCE=1 go test ./tests/acceptance -run 'DesktopAppleMailManualSyncAC(2|3|4|13)'` passed; `DESKTOP_APPLE_MAIL_MANUAL_SYNC_ACCEPTANCE=1 go test ./...` passed all non-manual-sync packages with AC-1 and later ACs still pending/failing for Phase 3+ behavior.
+  deviations: none
+  commit: b8a99bf Implement manual sync production source wiring
 
 ## Soft Flags
 - type: interface-fix
