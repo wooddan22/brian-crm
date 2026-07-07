@@ -6,6 +6,7 @@ import (
 
 	"salesdeal/client/internal/appshell"
 	"salesdeal/client/internal/appstate"
+	"salesdeal/client/internal/manualsync"
 )
 
 // ShellApp is the app facade surface consumed by native shell bindings.
@@ -16,6 +17,7 @@ type ShellApp interface {
 	CheckConnection(ctx context.Context) (appshell.ViewModel, error)
 	StartBackgroundSync(ctx context.Context) (appshell.ViewModel, error)
 	StopBackgroundSync(ctx context.Context) (appshell.ViewModel, error)
+	ManualSync(ctx context.Context) (manualsync.Result, error)
 	Disconnect(ctx context.Context) (appshell.ViewModel, error)
 }
 
@@ -97,6 +99,18 @@ func (p Presenter) StopBackgroundSync(ctx context.Context) (ShellViewModel, erro
 	}
 	vm, err := p.App.StopBackgroundSync(ctx)
 	return shellViewModelFrom(vm), err
+}
+
+// ManualSync is the Wails-facing binding for user-initiated Apple Mail sync.
+func (p Presenter) ManualSync(ctx context.Context) (manualsync.Result, error) {
+	if p.App == nil {
+		return manualsync.Result{
+			Status:        manualsync.StatusBlocked,
+			VisibleStatus: "app facade unavailable",
+			Rejected:      true,
+		}, errors.New("app facade unavailable")
+	}
+	return p.App.ManualSync(ctx)
 }
 
 // Disconnect is the Wails-facing binding for best-effort revoke and local logout.

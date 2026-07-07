@@ -12,6 +12,7 @@ import (
 	"salesdeal/client/internal/appshell"
 	"salesdeal/client/internal/appstate"
 	"salesdeal/client/internal/appui"
+	"salesdeal/client/internal/manualsync"
 	"salesdeal/client/internal/sourceaccess"
 )
 
@@ -76,6 +77,15 @@ func TestBoundAppPresenterActionsDelegate(t *testing.T) {
 			},
 			wantShellCall:  "stop",
 			wantDelegation: "appui.Presenter.StopBackgroundSync",
+		},
+		{
+			name: "manual sync",
+			run: func(app *BoundApp) error {
+				_, err := app.ManualSync()
+				return err
+			},
+			wantShellCall:  "manual_sync",
+			wantDelegation: "appui.Presenter.ManualSync",
 		},
 		{
 			name: "check access",
@@ -193,10 +203,18 @@ func TestBoundAppWailsPublicMethodsDoNotExposeContextArguments(t *testing.T) {
 	}
 }
 
-func TestBoundAppManualSyncIsNonExecutingPlaceholder(t *testing.T) {
+func TestBoundAppManualSyncDelegatesThroughPresenter(t *testing.T) {
 	observer := &recordingBindingObserver{}
+	presenter := &bindingShellPresenter{
+		vm: shellVM("ready"),
+		manualSync: manualsync.Result{
+			Status:        manualsync.StatusBlocked,
+			VisibleStatus: "Manual Sync blocked",
+			Blockers:      []manualsync.Blocker{manualsync.BlockerMissingAPIURL},
+		},
+	}
 	app, err := NewBoundApp(BindingOptions{
-		ShellPresenter:  &bindingShellPresenter{vm: shellVM("ready")},
+		ShellPresenter:  presenter,
 		AccessPresenter: &bindingAccessPresenter{vm: accessVM("ready")},
 		Observer:        observer,
 	})
@@ -209,14 +227,14 @@ func TestBoundAppManualSyncIsNonExecutingPlaceholder(t *testing.T) {
 		t.Fatalf("ManualSync() error = %v", err)
 	}
 
-	if !result.Visible || !result.Placeholder {
-		t.Fatalf("ManualSync() = %#v, want visible placeholder", result)
+	if result.Status != manualsync.StatusBlocked || !slices.Contains(result.Blockers, manualsync.BlockerMissingAPIURL) {
+		t.Fatalf("ManualSync() = %#v, want presenter result", result)
 	}
-	if result.ScanWork != 0 || result.ExtractWork != 0 || result.UploadWork != 0 || result.ScheduledSyncWork != 0 {
-		t.Fatalf("ManualSync() side effects = %#v, want all zero", result)
+	if !slices.Contains(presenter.calls, "manual_sync") {
+		t.Fatalf("presenter calls = %#v, missing manual_sync", presenter.calls)
 	}
-	if len(observer.presenterDelegations) != 0 || len(observer.directUtilityActions) != 0 {
-		t.Fatalf("observer = %#v/%#v, manual sync must not delegate or execute", observer.presenterDelegations, observer.directUtilityActions)
+	if !slices.Contains(observer.presenterDelegations, "appui.Presenter.ManualSync") || len(observer.directUtilityActions) != 0 {
+		t.Fatalf("observer = %#v/%#v, want presenter delegation only", observer.presenterDelegations, observer.directUtilityActions)
 	}
 }
 
@@ -370,9 +388,10 @@ func accessVM(diagnostics string) appui.AccessChecklistViewModel {
 }
 
 type bindingShellPresenter struct {
-	vm    appui.ShellViewModel
-	err   error
-	calls []string
+	vm         appui.ShellViewModel
+	err        error
+	manualSync manualsync.Result
+	calls      []string
 }
 
 func (p *bindingShellPresenter) Render(context.Context) (appui.ShellViewModel, error) {
@@ -403,6 +422,11 @@ func (p *bindingShellPresenter) StartBackgroundSync(context.Context) (appui.Shel
 func (p *bindingShellPresenter) StopBackgroundSync(context.Context) (appui.ShellViewModel, error) {
 	p.calls = append(p.calls, "stop")
 	return p.vm, p.err
+}
+
+func (p *bindingShellPresenter) ManualSync(context.Context) (manualsync.Result, error) {
+	p.calls = append(p.calls, "manual_sync")
+	return p.manualSync, p.err
 }
 
 func (p *bindingShellPresenter) Disconnect(context.Context) (appui.ShellViewModel, error) {

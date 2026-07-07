@@ -190,6 +190,7 @@ type Blocker string
 type Trigger string
 type Outcome string
 type FailureKind string
+type Status string
 
 const (
 	AccessReady                 AccessState = "ready"
@@ -212,4 +213,9 @@ const (
 	FailureTimeout     FailureKind = "timeout"
 	FailureHTTP429     FailureKind = "http_429"
 	FailureHTTP503     FailureKind = "http_503"
+
+	StatusBlocked              Status = "blocked"
+	StatusAlreadyRunning       Status = "already_running"
+	StatusSourceAccessRecovery Status = "source_access_recovery"
+	StatusAccepted             Status = "accepted"
 )

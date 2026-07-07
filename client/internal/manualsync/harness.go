@@ -19,6 +19,40 @@ func NewAcceptanceHarness() AcceptanceHarness {
 type ScaffoldHarness struct{}
 
 // Run executes one Manual Sync scenario through the scaffold contract.
-func (ScaffoldHarness) Run(context.Context, Scenario) (OutcomeRecord, error) {
-	return OutcomeRecord{}, ErrNotImplemented
+func (ScaffoldHarness) Run(ctx context.Context, scenario Scenario) (OutcomeRecord, error) {
+	if !scenario.ManualSyncClicked {
+		return OutcomeRecord{}, ErrNotImplemented
+	}
+
+	command := NewCommand(CommandDependencies{
+		Readiness: DefaultReadinessChecker{},
+	})
+	result, err := command.Run(ctx, Request{
+		APIURL:           scenario.APIURL,
+		DeviceToken:      scenario.PairingToken,
+		SourceAccess:     scenario.AppleMailAccess,
+		ActiveRun:        scenario.ActiveRun,
+		CurrentWatermark: scenario.InitialWatermark,
+		DiagnosticInputs: scenario.DiagnosticInputs,
+	})
+	if err != nil {
+		return OutcomeRecord{}, err
+	}
+	if result.Status == StatusAccepted {
+		return OutcomeRecord{}, ErrNotImplemented
+	}
+
+	outcome := OutcomeRecord{
+		RunStarted:                  result.RunStarted,
+		Trigger:                     TriggerManual,
+		Blockers:                    append([]Blocker(nil), result.Blockers...),
+		FinalWatermark:              result.CurrentWatermark,
+		SourceAccessRecoveryVisible: result.SourceAccessRecoverable,
+		SourceAccessActions:         append([]string(nil), result.RecoveryActions...),
+		Diagnostics:                 append([]string(nil), result.SanitizedDiagnostics...),
+		SecondManualRejected:        result.Status == StatusAlreadyRunning,
+		ManualSyncDisabled:          result.Status == StatusAlreadyRunning,
+		ActiveRunIntact:             result.Status == StatusAlreadyRunning,
+	}
+	return outcome, nil
 }

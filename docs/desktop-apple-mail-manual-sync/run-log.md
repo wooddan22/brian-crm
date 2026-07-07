@@ -11,5 +11,10 @@
 ## Phase Results
 
 ## Soft Flags
+- type: interface-fix
+  phase: Phase 1 - Manual Sync Command And Readiness Gates
+  what: Added ManualSync methods to the app shell, appui presenter, and Wails presenter contracts and replaced the placeholder Wails result alias with manualsync.Result.
+  why: Phase 1 explicitly replaces the placeholder result with a real app-shell command shape and requires Wails binding/presenter delegation through that path.
+  check: Confirm Phase 6 frontend work continues from manualsync.Result rather than the removed placeholder shape.
 
 ## Hard Ejects

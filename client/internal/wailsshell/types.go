@@ -1,5 +1,7 @@
 package wailsshell
 
+import "salesdeal/client/internal/manualsync"
+
 // Action identifies a Wails shell acceptance or harness scenario.
 type Action string
 
@@ -58,16 +60,8 @@ type Outcome struct {
 	ControlsRemainUsable   bool
 }
 
-// ManualSyncResult describes the intentionally non-executing manual sync
-// scaffold control. Implementations must keep all work counters at zero.
-type ManualSyncResult struct {
-	Visible           bool
-	Placeholder       bool
-	ScanWork          int
-	ExtractWork       int
-	UploadWork        int
-	ScheduledSyncWork int
-}
+// ManualSyncResult is the Wails-visible Manual Sync command result.
+type ManualSyncResult = manualsync.Result
 
 // FrontendInspection reports desktop frontend source-scope findings.
 type FrontendInspection struct {

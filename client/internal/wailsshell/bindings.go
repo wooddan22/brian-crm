@@ -8,6 +8,7 @@ import (
 	"salesdeal/client/internal/appshell"
 	"salesdeal/client/internal/appstate"
 	"salesdeal/client/internal/appui"
+	"salesdeal/client/internal/manualsync"
 	"salesdeal/client/internal/sourceaccess"
 )
 
@@ -21,6 +22,7 @@ type ShellPresenter interface {
 	CheckConnection(context.Context) (appui.ShellViewModel, error)
 	StartBackgroundSync(context.Context) (appui.ShellViewModel, error)
 	StopBackgroundSync(context.Context) (appui.ShellViewModel, error)
+	ManualSync(context.Context) (manualsync.Result, error)
 	Disconnect(context.Context) (appui.ShellViewModel, error)
 }
 
@@ -137,9 +139,19 @@ func (a *BoundApp) Disconnect() (appui.ShellViewModel, error) {
 	})
 }
 
-// ManualSync returns a visible non-executing scaffold result.
+// ManualSync delegates user-initiated sync to the shell presenter.
 func (a *BoundApp) ManualSync() (ManualSyncResult, error) {
-	return ManualSyncResult{Visible: true, Placeholder: true}, nil
+	presenter, err := a.shell()
+	if err != nil {
+		return sanitizeManualSyncResult(manualsync.Result{
+			Status:        manualsync.StatusBlocked,
+			VisibleStatus: err.Error(),
+			Rejected:      true,
+		}, nil), sanitizeBindingError(err, nil)
+	}
+	a.recordPresenterDelegation("manual_sync", "appui.Presenter.ManualSync")
+	result, err := presenter.ManualSync(context.Background())
+	return sanitizeManualSyncResult(result, nil), sanitizeBindingError(err, nil)
 }
 
 func (a *BoundApp) withShellPresenter(ctx context.Context, action string, target string, sensitive []string, call func(context.Context, ShellPresenter) (appui.ShellViewModel, error)) (appui.ShellViewModel, error) {
@@ -257,6 +269,22 @@ func ensureAccessRecoverable(vm appui.AccessChecklistViewModel, message string) 
 		vm.Diagnostics = message
 	}
 	return vm
+}
+
+func sanitizeManualSyncResult(result manualsync.Result, sensitive []string) manualsync.Result {
+	result.VisibleStatus = redactBindingText(result.VisibleStatus, sensitive)
+	for i := range result.SanitizedDiagnostics {
+		result.SanitizedDiagnostics[i] = redactBindingText(result.SanitizedDiagnostics[i], sensitive)
+	}
+	for i := range result.RecoveryActions {
+		result.RecoveryActions[i] = redactBindingText(result.RecoveryActions[i], sensitive)
+	}
+	result.Progress.Status = redactBindingText(result.Progress.Status, sensitive)
+	result.Progress.LatestError = redactBindingText(result.Progress.LatestError, sensitive)
+	for i := range result.History.SanitizedErrors {
+		result.History.SanitizedErrors[i] = redactBindingText(result.History.SanitizedErrors[i], sensitive)
+	}
+	return result
 }
 
 func sanitizeShellViewModel(vm appui.ShellViewModel, sensitive []string) appui.ShellViewModel {
