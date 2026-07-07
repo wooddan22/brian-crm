@@ -915,6 +915,9 @@ func aggregateOutcome(summaries []SourceSummary) Outcome {
 	skipped := 0
 	for _, summary := range summaries {
 		switch summary.Status {
+		case SourcePartialFailure:
+			failures++
+			successes++
 		case SourceFailed:
 			failures++
 		case SourceCanceled:

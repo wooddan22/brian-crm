@@ -2,10 +2,13 @@ package manualsync
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"os"
 	"strconv"
 	"time"
 
+	"salesdeal/client/internal/api"
 	"salesdeal/client/internal/cloudsync"
 	"salesdeal/client/internal/localmail"
 	"salesdeal/client/internal/syncengine"
@@ -36,6 +39,13 @@ func (ScaffoldHarness) Run(ctx context.Context, scenario Scenario) (OutcomeRecor
 
 	adapter := &acceptanceAppleMailAdapter{scenario: scenario}
 	cloud := &acceptanceCloudSyncRunner{scenario: scenario}
+	runCtx := ctx
+	if scenario.CancelAfterBatch > 0 {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		cloud.cancel = cancel
+	}
 	store := watermark.Store(&acceptanceWatermarkStore{})
 	deps := CommandDependencies{
 		Readiness: DefaultReadinessChecker{},
@@ -73,7 +83,7 @@ func (ScaffoldHarness) Run(ctx context.Context, scenario Scenario) (OutcomeRecor
 
 	coordinator, _ := deps.Coordinator.(*acceptanceManualSyncCoordinator)
 	command := NewCommand(deps)
-	result, err := command.Run(ctx, Request{
+	result, err := command.Run(runCtx, Request{
 		APIURL:           scenario.APIURL,
 		DeviceToken:      scenario.PairingToken,
 		SourceAccess:     scenario.AppleMailAccess,
@@ -104,12 +114,22 @@ func (ScaffoldHarness) Run(ctx context.Context, scenario Scenario) (OutcomeRecor
 		Diagnostics:                 append([]string(nil), result.SanitizedDiagnostics...),
 		Outcome:                     result.Outcome,
 		VisibleStatus:               result.VisibleStatus,
+		DeviceUnauthorized:          result.DeviceUnauthorized,
+		RequiresUserAction:          result.RequiresAction,
+		RetryAttempts:               append([]time.Duration(nil), cloud.retryAttempts...),
+		BoundedRetryPolicyUsed:      cloud.boundedRetryPolicyUsed,
+		RetryEligibleWork:           append([]string(nil), result.RetryEligibleWork...),
 		SecondManualRejected:        result.Status == StatusAlreadyRunning,
 		ManualSyncDisabled:          result.Status == StatusAlreadyRunning,
 		ActiveRunIntact:             result.Status == StatusAlreadyRunning,
 		Wiring:                      wiring,
 		LoadedEntireMailbox:         adapter.result.LoadedFullMailboxBeforeEmit,
 		MaxMessagesLoadedAtOnce:     adapter.result.PeakBufferedMessages,
+		CancellationObserved:        result.Outcome == OutcomeCanceled,
+		UploadsAfterCancellation:    cloud.uploadsAfterCancellation(),
+	}
+	if result.Outcome == OutcomePartialFailure && result.CurrentWatermark != scenario.InitialWatermark {
+		outcome.SafeProgressPreserved = true
 	}
 	if coordinator != nil && coordinator.sourceResult.Summary.Diagnostic == "No new Apple Mail messages to sync" {
 		outcome.VisibleStatus = coordinator.sourceResult.Summary.Diagnostic
@@ -134,11 +154,26 @@ func (c *acceptanceManualSyncCoordinator) StartRun(ctx context.Context, req sync
 		return syncengine.RunResult{}, err
 	}
 	c.sourceResult = sourceResult
+	outcome := syncengine.OutcomeSucceeded
+	if sourceResult.SharedBlocker != "" {
+		outcome = syncengine.OutcomeBlocked
+	} else {
+		switch sourceResult.Summary.Status {
+		case syncengine.SourcePartialFailure:
+			outcome = syncengine.OutcomePartialFailure
+		case syncengine.SourceFailed:
+			outcome = syncengine.OutcomeFailed
+		case syncengine.SourceCanceled:
+			outcome = syncengine.OutcomeCanceled
+		}
+	}
 	return syncengine.RunResult{
-		Outcome:            syncengine.OutcomeSucceeded,
+		Outcome:            outcome,
 		Trigger:            req.Trigger,
 		DurableWatermark:   sourceResult.DurableWatermark,
+		SharedBlocker:      sourceResult.SharedBlocker,
 		RequiresUserAction: sourceResult.RequiresUserAction,
+		RetryEligibleWork:  append([]string(nil), sourceResult.RetryEligibleWork...),
 	}, nil
 }
 
@@ -171,39 +206,134 @@ type acceptanceAppleMailAdapter struct {
 func (a *acceptanceAppleMailAdapter) DiscoverAndScan(context.Context, AppleMailDiscoverRequest) (AppleMailScanResult, error) {
 	a.called = true
 	a.result = acceptanceScanResult(a.scenario.AppleMailStreams)
+	a.result.StreamFailures = a.scenario.StreamFailures
 	return a.result, nil
 }
 
 type acceptanceCloudSyncRunner struct {
-	scenario              Scenario
-	nextResponse          int
-	uploads               []UploadRequest
-	watermarkAdvancements []string
+	scenario               Scenario
+	nextResponse           int
+	uploads                []UploadRequest
+	watermarkAdvancements  []string
+	retryAttempts          []time.Duration
+	boundedRetryPolicyUsed bool
+	cancel                 context.CancelFunc
+	canceledAtUpload       int
 }
 
-func (r *acceptanceCloudSyncRunner) Run(_ context.Context, req cloudsync.RunRequest) (cloudsync.RunResult, error) {
+func (r *acceptanceCloudSyncRunner) Run(ctx context.Context, req cloudsync.RunRequest) (cloudsync.RunResult, error) {
 	r.uploads = append(r.uploads, UploadRequest{
 		APIURL:       req.APIBaseURL,
 		Source:       string(syncengine.SourceAppleMail),
 		MessageCount: len(req.Messages),
 	})
-	cursor := watermark.CursorEnvelope{}
+	client := cloudsync.NewClient(cloudsync.Config{
+		BatchSize:   cloudsync.MaxBatchSize,
+		MaxAttempts: cloudsync.DefaultAttempts,
+	})
+	runReq := req
+	runReq.ResponseScript = r.nextResponseScript(req)
+	result, err := client.Run(ctx, runReq)
+	if len(result.Backoffs) > 0 {
+		r.retryAttempts = append(r.retryAttempts, result.Backoffs...)
+		r.boundedRetryPolicyUsed = true
+	}
+	if err == nil && result.Progress.State == cloudsync.RunStateSucceeded && result.Watermark.Version != 0 {
+		r.watermarkAdvancements = append(r.watermarkAdvancements, displayCursor(result.Watermark))
+	}
+	if r.scenario.CancelAfterBatch > 0 && len(r.uploads) == r.scenario.CancelAfterBatch && r.cancel != nil {
+		r.canceledAtUpload = len(r.uploads)
+		r.cancel()
+	}
+	return result, err
+}
+
+func (r *acceptanceCloudSyncRunner) uploadsAfterCancellation() int {
+	if r.canceledAtUpload == 0 {
+		return 0
+	}
+	if extra := len(r.uploads) - r.canceledAtUpload; extra > 0 {
+		return extra
+	}
+	return 0
+}
+
+func (r *acceptanceCloudSyncRunner) nextResponseScript(req cloudsync.RunRequest) []cloudsync.ScriptedBatchResponse {
+	response := CloudResponse{Status: http.StatusOK}
 	if r.nextResponse < len(r.scenario.CloudResponses) {
-		response := r.scenario.CloudResponses[r.nextResponse]
+		response = r.scenario.CloudResponses[r.nextResponse]
 		r.nextResponse++
-		if response.Status == 0 || response.Status == 200 {
-			cursor = acceptanceCursor(req.SourceStream.SourceStreamID, len(req.Messages), response.Cursor)
+	}
+	script := []cloudsync.ScriptedBatchResponse{scriptedCloudResponse(response, req.Messages)}
+	if !retryableManualCloudResponse(response) {
+		return script
+	}
+	for len(script) < cloudsync.DefaultAttempts {
+		if r.nextResponse < len(r.scenario.CloudResponses) {
+			next := r.scenario.CloudResponses[r.nextResponse]
+			if !retryableManualCloudResponse(next) {
+				break
+			}
+			r.nextResponse++
+			script = append(script, scriptedCloudResponse(next, req.Messages))
+			continue
 		}
-	} else if len(req.Messages) > 0 {
-		cursor = req.Messages[len(req.Messages)-1].ProposedCursor
+		script = append(script, scriptedCloudResponse(response, req.Messages))
 	}
-	if cursor.Version != 0 {
-		r.watermarkAdvancements = append(r.watermarkAdvancements, displayCursor(cursor))
+	return script
+}
+
+func scriptedCloudResponse(response CloudResponse, messages []cloudsync.Message) cloudsync.ScriptedBatchResponse {
+	switch {
+	case response.RetryableFailure == FailureNetwork:
+		return cloudsync.ScriptedBatchResponse{Err: errors.New("temporary network failure")}
+	case response.RetryableFailure == FailureTimeout || response.TimedOut:
+		return cloudsync.ScriptedBatchResponse{TimedOut: true}
+	case response.RetryableFailure == FailureHTTP429:
+		return cloudsync.ScriptedBatchResponse{StatusCode: http.StatusTooManyRequests}
+	case response.RetryableFailure == FailureHTTP503:
+		return cloudsync.ScriptedBatchResponse{StatusCode: http.StatusServiceUnavailable}
+	case response.Failed:
+		return cloudsync.ScriptedBatchResponse{StatusCode: http.StatusInternalServerError}
+	case response.Malformed:
+		return cloudsync.ScriptedBatchResponse{StatusCode: http.StatusOK, Body: `{"results":[`}
+	case response.UnsafeItemResults:
+		return cloudsync.ScriptedBatchResponse{StatusCode: http.StatusOK, Results: unsafeItemResults(messages)}
+	case response.Status != 0:
+		return cloudsync.ScriptedBatchResponse{StatusCode: response.Status, Results: safeItemResults(messages)}
+	default:
+		return cloudsync.ScriptedBatchResponse{StatusCode: http.StatusOK, Results: safeItemResults(messages)}
 	}
-	return cloudsync.RunResult{
-		Watermark: cursor,
-		Progress:  cloudsync.Progress{Attempted: len(req.Messages), Created: len(req.Messages)},
-	}, nil
+}
+
+func retryableManualCloudResponse(response CloudResponse) bool {
+	return response.Failed ||
+		response.TimedOut ||
+		response.RetryableFailure == FailureNetwork ||
+		response.RetryableFailure == FailureTimeout ||
+		response.RetryableFailure == FailureHTTP429 ||
+		response.RetryableFailure == FailureHTTP503
+}
+
+func safeItemResults(messages []cloudsync.Message) []cloudsync.ItemResult {
+	results := make([]cloudsync.ItemResult, 0, len(messages))
+	for _, message := range messages {
+		results = append(results, cloudsync.ItemResult{
+			ClientMessageID: message.ClientMessageID,
+			SourceMessageID: message.SourceMessageID,
+			Status:          api.UploadStatusCreated,
+		})
+	}
+	return results
+}
+
+func unsafeItemResults(messages []cloudsync.Message) []cloudsync.ItemResult {
+	results := safeItemResults(messages)
+	if len(results) > 0 {
+		results[0].Status = api.UploadStatusError
+		results[0].Diagnostics = "temporary item failure"
+	}
+	return results
 }
 
 type acceptanceWatermarkStore struct {

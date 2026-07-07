@@ -50,5 +50,10 @@
   what: Extended manualsync.AppleMailScanResult with runner-facing AppleMailMessageChunk payloads and cursor proposals.
   why: Phase 3 must convert adapter chunks into cloudsync messages with per-chunk cursor proposals; the Phase 2 projection only exposed stream IDs and telemetry.
   check: Confirm Phase 4 failure handling reuses these chunks without widening the adapter contract again.
+- type: interface-fix
+  phase: Phase 4 - Failure Isolation, Cloud Retry Safety, And Cancellation
+  what: Added a source-level partial-failure status and stream-local failure projection for Apple Mail scan results.
+  why: Phase 4 must distinguish isolated stream failures from total source failure while preserving safe stream progress and continuing later streams.
+  check: Confirm Phase 5 history/progress surfaces display partial-failure source summaries without treating them as full success.
 
 ## Hard Ejects

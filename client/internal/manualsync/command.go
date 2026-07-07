@@ -83,6 +83,8 @@ type Result struct {
 	RunStarted              bool
 	Rejected                bool
 	SourceAccessRecoverable bool
+	DeviceUnauthorized      bool
+	RetryEligibleWork       []string
 }
 
 // NewCommand returns a scaffold command with explicit dependencies.
@@ -150,12 +152,14 @@ func (c Command) Run(ctx context.Context, req Request) (Result, error) {
 		watermark = readiness.CurrentWatermark
 	}
 	return Result{
-		Status:           StatusAccepted,
-		Outcome:          OutcomeSucceeded,
-		VisibleStatus:    "Manual Sync accepted",
-		CurrentWatermark: watermark,
-		RunStarted:       true,
-		RequiresAction:   run.RequiresUserAction,
+		Status:             StatusAccepted,
+		Outcome:            manualOutcomeFromSyncOutcome(run.Outcome),
+		VisibleStatus:      "Manual Sync accepted",
+		CurrentWatermark:   watermark,
+		RunStarted:         true,
+		RequiresAction:     run.RequiresUserAction,
+		DeviceUnauthorized: run.SharedBlocker == syncengine.BlockerUnauthorized,
+		RetryEligibleWork:  append([]string(nil), run.RetryEligibleWork...),
 	}, nil
 }
 
@@ -235,6 +239,17 @@ func containsBlocker(blockers []Blocker, want Blocker) bool {
 	return false
 }
 
+func manualOutcomeFromSyncOutcome(outcome syncengine.Outcome) Outcome {
+	switch outcome {
+	case syncengine.OutcomePartialFailure:
+		return OutcomePartialFailure
+	case syncengine.OutcomeCanceled:
+		return OutcomeCanceled
+	default:
+		return OutcomeSucceeded
+	}
+}
+
 // AppleMailSourceRunner adapts production Apple Mail scan/upload behavior to
 // the syncengine SourceRunner contract.
 type AppleMailSourceRunner struct {
@@ -273,6 +288,7 @@ type AppleMailDiscoverRequest struct {
 type AppleMailScanResult struct {
 	Streams                     []Stream
 	Chunks                      []AppleMailMessageChunk
+	StreamFailures              map[string]FailureKind
 	Diagnostics                 []string
 	PeakBufferedMessages        int
 	LoadedFullMailboxBeforeEmit bool
@@ -336,16 +352,29 @@ func (r AppleMailSourceRunner) RunSource(ctx context.Context, _ syncengine.Sourc
 	}
 
 	var latestWatermark watermark.CursorEnvelope
+	safeProgress := false
+	streamFailures := 0
 	for _, stream := range scan.Streams {
 		if !stream.Eligible {
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return canceledAppleMailSourceResult(result, latestWatermark), nil
+		}
+		if scan.StreamFailures != nil && scan.StreamFailures[stream.ID] != "" {
+			streamFailures++
+			result.Errors++
+			continue
+		}
 		for _, chunk := range chunksByStream[stream.ID] {
 			if err := ctx.Err(); err != nil {
-				return result, err
+				return canceledAppleMailSourceResult(result, latestWatermark), nil
 			}
 			normalized := messagesWithChunkCursor(chunk)
 			for _, batch := range splitCloudMessages(normalized, cloudsync.MaxBatchSize) {
+				if err := ctx.Err(); err != nil {
+					return canceledAppleMailSourceResult(result, latestWatermark), nil
+				}
 				sourceStream := sourceStreamForBatch(stream.ID, batch)
 				initialCursor, err := r.initialCursor(ctx, sourceStream)
 				if err != nil {
@@ -359,10 +388,6 @@ func (r AppleMailSourceRunner) RunSource(ctx context.Context, _ syncengine.Sourc
 					InitialCursor: initialCursor,
 					Messages:      batch,
 				})
-				if err != nil {
-					result.Summary.Status = syncengine.SourceFailed
-					return result, err
-				}
 				result.Attempted += cloudResult.Progress.Attempted
 				result.Created += cloudResult.Progress.Created
 				result.Duplicate += cloudResult.Progress.Duplicate
@@ -371,8 +396,21 @@ func (r AppleMailSourceRunner) RunSource(ctx context.Context, _ syncengine.Sourc
 				result.Errors += cloudResult.Progress.Error
 				result.RequiresUserAction = result.RequiresUserAction || cloudResult.RequiresUserAction
 				result.RetryEligibleWork = append(result.RetryEligibleWork, cloudResult.PendingSourceMessageIDs...)
-				if cloudResult.Watermark.Version != 0 {
+				if err != nil {
+					if ctx.Err() != nil {
+						if cloudBatchSucceeded(cloudResult) && cloudResult.Watermark.Version != 0 {
+							latestWatermark = cloudResult.Watermark
+						}
+						return canceledAppleMailSourceResult(result, latestWatermark), nil
+					}
+					return failedAppleMailSourceResult(result, cloudResult, err, latestWatermark), nil
+				}
+				if unsafeCloudResult(cloudResult) {
+					return failedAppleMailSourceResult(result, cloudResult, nil, latestWatermark), nil
+				}
+				if cloudBatchSucceeded(cloudResult) && cloudResult.Watermark.Version != 0 {
 					latestWatermark = cloudResult.Watermark
+					safeProgress = true
 				}
 			}
 		}
@@ -380,10 +418,70 @@ func (r AppleMailSourceRunner) RunSource(ctx context.Context, _ syncengine.Sourc
 	if latestWatermark.Version != 0 {
 		result.DurableWatermark = displayCursor(latestWatermark)
 	}
+	if streamFailures > 0 {
+		if safeProgress {
+			result.Summary.Status = syncengine.SourcePartialFailure
+		} else {
+			result.Summary.Status = syncengine.SourceFailed
+		}
+		result.Summary.Diagnostic = "one or more Apple Mail streams failed"
+	}
 	if scan.PeakBufferedMessages > 0 || scan.LoadedFullMailboxBeforeEmit {
 		result.Summary.Diagnostic = streamingTelemetry(scan)
 	}
 	return result, nil
+}
+
+func cloudBatchSucceeded(result cloudsync.RunResult) bool {
+	if result.Progress.State == cloudsync.RunStateSucceeded {
+		return true
+	}
+	return result.Watermark.Version != 0 &&
+		result.ConnectionState != cloudsync.ConnectionStateUnauthorized &&
+		len(result.PendingSourceMessageIDs) == 0 &&
+		result.Progress.Error == 0
+}
+
+func unsafeCloudResult(result cloudsync.RunResult) bool {
+	return result.ConnectionState == cloudsync.ConnectionStateUnauthorized ||
+		result.RequiresUserAction ||
+		len(result.PendingSourceMessageIDs) > 0 ||
+		result.Progress.State == cloudsync.RunStateFailed ||
+		result.Progress.State == cloudsync.RunStateUnauthorized
+}
+
+func failedAppleMailSourceResult(result syncengine.SourceRunResult, cloudResult cloudsync.RunResult, err error, latestWatermark watermark.CursorEnvelope) syncengine.SourceRunResult {
+	if latestWatermark.Version != 0 {
+		result.DurableWatermark = displayCursor(latestWatermark)
+	}
+	if result.Created > 0 || result.Duplicate > 0 || result.Quarantined > 0 {
+		result.Summary.Status = syncengine.SourcePartialFailure
+	} else {
+		result.Summary.Status = syncengine.SourceFailed
+	}
+	if cloudResult.ConnectionState == cloudsync.ConnectionStateUnauthorized || cloudResult.RequiresUserAction {
+		result.SharedBlocker = syncengine.BlockerUnauthorized
+		result.RequiresUserAction = true
+	}
+	if result.Summary.Diagnostic == "" {
+		if err != nil {
+			result.Summary.Diagnostic = cloudsync.SanitizeDiagnostic(err.Error())
+		} else if cloudResult.Progress.LastError != "" {
+			result.Summary.Diagnostic = cloudsync.SanitizeDiagnostic(cloudResult.Progress.LastError)
+		} else {
+			result.Summary.Diagnostic = "Apple Mail cloud upload failed"
+		}
+	}
+	return result
+}
+
+func canceledAppleMailSourceResult(result syncengine.SourceRunResult, latestWatermark watermark.CursorEnvelope) syncengine.SourceRunResult {
+	result.Summary.Status = syncengine.SourceCanceled
+	result.Summary.Diagnostic = ""
+	if latestWatermark.Version != 0 {
+		result.DurableWatermark = displayCursor(latestWatermark)
+	}
+	return result
 }
 
 func (r AppleMailSourceRunner) initialCursor(ctx context.Context, stream watermark.SourceStream) (watermark.CursorEnvelope, error) {
