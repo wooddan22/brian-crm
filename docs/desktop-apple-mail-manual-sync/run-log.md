@@ -9,6 +9,14 @@
 - Good red full client check: `DESKTOP_APPLE_MAIL_MANUAL_SYNC_ACCEPTANCE=1 go test ./...` passes all non-manual-sync packages; manual-sync acceptance tests fail on `manualsync.ErrNotImplemented`.
 
 ## Phase Results
+- phase: Phase 1 - Manual Sync Command And Readiness Gates
+  status: complete
+  built: Manual Sync readiness gate command, app-shell facade, appui and Wails binding delegation, blocked-run acceptance harness behavior.
+  tests_added: client/internal/manualsync/command_test.go; client/internal/appshell/manual_sync_test.go; updated client/internal/appui/presenter_test.go; updated client/internal/wailsshell/bindings_test.go and scenario coverage.
+  acceptance: AC-2 verified; AC-3 partial/recovery behavior verified; AC-13 partial/active-run rejection verified.
+  verification: `DESKTOP_APPLE_MAIL_MANUAL_SYNC_ACCEPTANCE=1 go test ./tests/acceptance -run 'DesktopAppleMailManualSyncAC(2|3|13)'` passed; `go test ./internal/manualsync ./internal/appshell ./internal/appui ./internal/wailsshell` passed; `DESKTOP_APPLE_MAIL_MANUAL_SYNC_ACCEPTANCE=1 go test ./...` passed all non-manual-sync packages with later ACs still failing on `manualsync.ErrNotImplemented`.
+  deviations: none
+  commit: 5f04fc9 Implement manual sync readiness gates
 
 ## Soft Flags
 - type: interface-fix
