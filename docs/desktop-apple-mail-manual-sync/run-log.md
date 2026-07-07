@@ -49,6 +49,23 @@
   verification: `go test ./internal/manualsync ./internal/syncengine ./internal/appshell ./internal/appui ./internal/wailsshell` passed; `DESKTOP_APPLE_MAIL_MANUAL_SYNC_ACCEPTANCE=1 go test ./tests/acceptance -run DesktopAppleMailManualSync` passed; `DESKTOP_APPLE_MAIL_MANUAL_SYNC_ACCEPTANCE=1 go test ./...` passed.
   deviations: none
   commit: 679a0b6 Implement manual sync progress history diagnostics
+- phase: Phase 6 - Desktop UI And Acceptance Harness Integration
+  status: complete
+  built: Production Manual Sync frontend binding normalization, enabled/busy Manual Sync UI, compact result/progress rendering, duplicate-click prevention, and production Wails shell checks.
+  tests_added: updated client/internal/wailsshell/frontend_test.go, client/internal/wailsshell/bindings_test.go, and client/internal/wailsshell/scenario_test.go for production Manual Sync UI/binding behavior.
+  acceptance: AC-13 fully verified at UI/binding level; AC-1 through AC-19 integration confirmed.
+  verification: `go test ./internal/wailsshell ./internal/appui ./internal/appshell ./internal/manualsync` passed; `DESKTOP_APPLE_MAIL_MANUAL_SYNC_ACCEPTANCE=1 go test ./tests/acceptance -run DesktopAppleMailManualSync` passed; `npm run build` passed in `client/desktop/frontend`; `DESKTOP_APPLE_MAIL_MANUAL_SYNC_ACCEPTANCE=1 go test ./...` passed.
+  deviations: none
+  commit: 7d8b719 Implement desktop manual sync UI integration
+
+## Integration Verification
+- full_acceptance: `DESKTOP_APPLE_MAIL_MANUAL_SYNC_ACCEPTANCE=1 go test ./tests/acceptance -run DesktopAppleMailManualSync` passed.
+- full_client: `DESKTOP_APPLE_MAIL_MANUAL_SYNC_ACCEPTANCE=1 go test ./...` passed from `client/`.
+- frontend_build: `npm run build` passed from `client/desktop/frontend`.
+- server_smoke: `go test ./server/...` passed.
+- cross_phase: AC-1, AC-3, AC-13, and AC-19 were verified after their contributing phases connected; all are green in the final acceptance suite.
+- non_functional: AC-15, AC-16, AC-17, AC-18, and AC-19 are covered by acceptance and phase tests; real macOS Apple Mail and live cloud API operation were not exercised in this sandbox.
+- exploratory: checked full client suite, frontend production build, and server Go smoke tests; no new defect found.
 
 ## Soft Flags
 - type: interface-fix
