@@ -123,12 +123,13 @@ func (c Command) Run(ctx context.Context, req Request) (Result, error) {
 	if c.Deps.Coordinator == nil {
 		return Result{}, ErrNotImplemented
 	}
+	if c.Deps.SourceRunner == nil {
+		return Result{}, ErrNotImplemented
+	}
 	runReq := syncengine.RunRequest{
 		Trigger: syncengine.TriggerManual,
 	}
-	if c.Deps.SourceRunner != nil {
-		runReq.Sources = []syncengine.SourceRunner{c.Deps.SourceRunner}
-	}
+	runReq.Sources = []syncengine.SourceRunner{c.Deps.SourceRunner}
 	run, err := c.Deps.Coordinator.StartRun(ctx, runReq)
 	if err != nil {
 		return Result{}, err
@@ -243,8 +244,15 @@ type AppleMailSourceRunner struct {
 type AppleMailSourceDependencies struct {
 	Adapter          AppleMailAdapter
 	CloudSync        CloudSyncRunner
+	APIURLProvider   APIURLProvider
+	TokenProvider    cloudsync.TokenProvider
 	WatermarkStore   watermark.Store
 	ProgressReporter StatusRecorder
+}
+
+// APIURLProvider supplies the configured cloud API URL at run time.
+type APIURLProvider interface {
+	APIBaseURL(context.Context) (string, error)
 }
 
 // AppleMailAdapter is the Apple Mail scan surface used by Manual Sync.

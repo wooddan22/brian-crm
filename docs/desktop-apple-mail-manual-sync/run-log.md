@@ -24,5 +24,10 @@
   what: Added ManualSync methods to the app shell, appui presenter, and Wails presenter contracts and replaced the placeholder Wails result alias with manualsync.Result.
   why: Phase 1 explicitly replaces the placeholder result with a real app-shell command shape and requires Wails binding/presenter delegation through that path.
   check: Confirm Phase 6 frontend work continues from manualsync.Result rather than the removed placeholder shape.
+- type: interface-fix
+  phase: Phase 2 - Production Apple Mail Source Runner Wiring
+  what: Extended manualsync.AppleMailSourceDependencies with API URL and token provider seams.
+  why: Phase 2 wiring must carry production API URL config and token-store dependencies to the Apple Mail source-runner boundary without starting scan/upload behavior.
+  check: Confirm Phase 3 runner execution consumes these seams for upload requests instead of adding a second config/token path.
 
 ## Hard Ejects
