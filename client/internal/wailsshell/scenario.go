@@ -461,12 +461,31 @@ func applyAccessViewModel(outcome *Outcome, access appui.AccessChecklistViewMode
 func applyManualSyncResult(outcome *Outcome, result ManualSyncResult) {
 	outcome.ManualSyncVisible = true
 	outcome.ManualSyncPlaceholder = false
+	outcome.ManualSyncStatus = string(result.Status)
+	outcome.ManualSyncOutcome = string(result.Outcome)
+	outcome.ManualSyncRejected = result.Rejected
+	outcome.ManualSyncRequiresAction = result.RequiresAction
+	outcome.ManualSyncProgressStatus = result.Progress.Status
+	outcome.ManualSyncProgressAttempted = result.Progress.AttemptedCount
+	outcome.ManualSyncLatestError = result.Progress.LatestError
 	if result.RunStarted {
 		outcome.CommandStarted = true
 	}
 	outcome.RenderedControls = appendUnique(outcome.RenderedControls, "Manual Sync")
-	outcome.RenderedTexts = appendUnique(outcome.RenderedTexts, "Manual Sync", result.VisibleStatus)
-	appendDiagnostic(outcome, result.SanitizedDiagnostics...)
+	outcome.RenderedTexts = appendUnique(outcome.RenderedTexts,
+		"Manual Sync",
+		result.VisibleStatus,
+		result.Progress.Status,
+		result.Progress.LatestError,
+		string(result.History.Outcome),
+		result.History.Watermark,
+	)
+	outcome.RenderedStatuses = appendUnique(outcome.RenderedStatuses,
+		"Manual Sync",
+		result.VisibleStatus,
+		result.Progress.Status,
+	)
+	appendDiagnostic(outcome, append(result.SanitizedDiagnostics, result.Progress.LatestError)...)
 }
 
 func recordScenarioError(outcome *Outcome, err error) {

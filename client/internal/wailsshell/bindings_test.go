@@ -238,6 +238,64 @@ func TestBoundAppManualSyncDelegatesThroughPresenter(t *testing.T) {
 	}
 }
 
+func TestBoundAppManualSyncReturnsRealStatusProgressAndHistory(t *testing.T) {
+	presenter := &bindingShellPresenter{
+		vm: shellVM("ready"),
+		manualSync: manualsync.Result{
+			Status:        manualsync.StatusAccepted,
+			Outcome:       manualsync.OutcomePartialFailure,
+			VisibleStatus: "Manual Sync accepted with Bearer raw-device-token",
+			Progress: manualsync.ProgressEvent{
+				Status:         "Syncing Apple Mail",
+				StreamContext:  "apple_mail",
+				AttemptedCount: 12,
+				CreatedCount:   10,
+				ErrorCount:     2,
+				LatestError:    "network failed for Bearer raw-device-token",
+			},
+			History: manualsync.RunSummary{
+				Outcome:            manualsync.OutcomePartialFailure,
+				AttemptedCount:     12,
+				CreatedCount:       10,
+				ErrorCount:         2,
+				Watermark:          "cursor-123",
+				RetryEligibleCount: 2,
+				SanitizedErrors:    []string{"retry Bearer raw-device-token"},
+			},
+			CurrentWatermark:  "cursor-123",
+			RunStarted:        true,
+			RetryEligibleWork: []string{"message-1", "message-2"},
+		},
+	}
+	app, err := NewBoundApp(BindingOptions{
+		ShellPresenter:  presenter,
+		AccessPresenter: &bindingAccessPresenter{vm: accessVM("ready")},
+	})
+	if err != nil {
+		t.Fatalf("NewBoundApp() error = %v", err)
+	}
+
+	result, err := app.ManualSync()
+	if err != nil {
+		t.Fatalf("ManualSync() error = %v", err)
+	}
+
+	if result.Status != manualsync.StatusAccepted || result.Outcome != manualsync.OutcomePartialFailure || !result.RunStarted {
+		t.Fatalf("ManualSync() status result = %#v, want accepted partial-failure run", result)
+	}
+	if result.Progress.AttemptedCount != 12 || result.Progress.CreatedCount != 10 || result.Progress.ErrorCount != 2 {
+		t.Fatalf("ManualSync() progress = %#v, want real counters", result.Progress)
+	}
+	if result.History.Watermark != "cursor-123" || result.History.RetryEligibleCount != 2 {
+		t.Fatalf("ManualSync() history = %#v, want real latest history", result.History)
+	}
+	assertNoBindingLeak(t, strings.Join([]string{
+		result.VisibleStatus,
+		result.Progress.LatestError,
+		strings.Join(result.History.SanitizedErrors, "\n"),
+	}, "\n"), "raw-device-token", "Bearer raw-device-token")
+}
+
 func TestBoundAppNilPresentersReturnRecoverableModels(t *testing.T) {
 	app, err := NewBoundApp(BindingOptions{})
 	if err != nil {
