@@ -1,0 +1,15 @@
+# Run Log: Desktop Apple Mail Manual Sync
+
+**Branch:** feature/desktop-apple-mail-manual-sync
+**Started:** 2026-07-07
+
+## Setup
+- Preconditions: requirements, testing strategy, scaffold, and phase plan are present and approved.
+- Good red acceptance check: `DESKTOP_APPLE_MAIL_MANUAL_SYNC_ACCEPTANCE=1 go test ./tests/acceptance -run DesktopAppleMailManualSync` fails on `manualsync.ErrNotImplemented`.
+- Good red full client check: `DESKTOP_APPLE_MAIL_MANUAL_SYNC_ACCEPTANCE=1 go test ./...` passes all non-manual-sync packages; manual-sync acceptance tests fail on `manualsync.ErrNotImplemented`.
+
+## Phase Results
+
+## Soft Flags
+
+## Hard Ejects
