@@ -112,6 +112,11 @@ func (c Command) Run(ctx context.Context, req Request) (Result, error) {
 			status = StatusSourceAccessRecovery
 			visible = "Apple Mail access needs attention"
 		}
+		for _, diagnostic := range readiness.SanitizedDiagnostics {
+			if err := recordManualDiagnostic(ctx, c.Deps.StatusRecorder, diagnostic); err != nil {
+				return Result{}, err
+			}
+		}
 		return Result{
 			Status:                  status,
 			VisibleStatus:           visible,
@@ -151,10 +156,18 @@ func (c Command) Run(ctx context.Context, req Request) (Result, error) {
 	if watermark == "" {
 		watermark = readiness.CurrentWatermark
 	}
+	summary := manualRunSummaryFromRun(run)
+	if c.Deps.StatusRecorder != nil {
+		if err := c.Deps.StatusRecorder.RecordRunSummary(ctx, summary); err != nil {
+			return Result{}, err
+		}
+	}
 	return Result{
 		Status:             StatusAccepted,
 		Outcome:            manualOutcomeFromSyncOutcome(run.Outcome),
 		VisibleStatus:      "Manual Sync accepted",
+		Progress:           manualProgressFromStatus(run.Status),
+		History:            summary,
 		CurrentWatermark:   watermark,
 		RunStarted:         true,
 		RequiresAction:     run.RequiresUserAction,
@@ -247,6 +260,70 @@ func manualOutcomeFromSyncOutcome(outcome syncengine.Outcome) Outcome {
 		return OutcomeCanceled
 	default:
 		return OutcomeSucceeded
+	}
+}
+
+func manualRunSummaryFromRun(run syncengine.RunResult) RunSummary {
+	startedAt := run.StartedAt
+	endedAt := run.FinishedAt
+	now := time.Now().UTC()
+	if startedAt.IsZero() {
+		startedAt = now
+	}
+	if endedAt.IsZero() {
+		endedAt = now
+	}
+	summary := RunSummary{
+		ID:                 manualRunSummaryID(run.Trigger, startedAt),
+		StartedAt:          startedAt,
+		EndedAt:            endedAt,
+		Outcome:            manualOutcomeFromSyncOutcome(run.Outcome),
+		AttemptedCount:     run.Status.Attempted,
+		CreatedCount:       run.Status.Created,
+		DuplicateCount:     run.Status.Duplicate,
+		InvalidCount:       run.Status.Invalid,
+		QuarantinedCount:   run.Status.Quarantined,
+		ErrorCount:         run.Status.Errors,
+		Watermark:          run.DurableWatermark,
+		RetryEligibleCount: len(run.RetryEligibleWork),
+	}
+	for _, source := range run.SourceSummaries {
+		id := strings.TrimSpace(string(source.Name))
+		if id == "" {
+			id = string(syncengine.SourceAppleMail)
+		}
+		summary.SourceSummaries = append(summary.SourceSummaries, StreamSummary{
+			ID:             id,
+			AttemptedCount: run.Status.Attempted,
+		})
+		if source.Diagnostic != "" {
+			summary.SanitizedErrors = append(summary.SanitizedErrors, source.Diagnostic)
+		}
+	}
+	if len(summary.SourceSummaries) == 0 {
+		summary.SourceSummaries = []StreamSummary{{ID: string(syncengine.SourceAppleMail), AttemptedCount: run.Status.Attempted}}
+	}
+	return summary
+}
+
+func manualRunSummaryID(trigger syncengine.Trigger, startedAt time.Time) string {
+	if trigger == "" {
+		trigger = syncengine.TriggerManual
+	}
+	return string(trigger) + "-" + startedAt.UTC().Format("20060102T150405.000000000Z")
+}
+
+func manualProgressFromStatus(status syncengine.StatusSnapshot) ProgressEvent {
+	return ProgressEvent{
+		Status:           "Syncing Apple Mail",
+		StreamContext:    string(status.ActiveSource),
+		AttemptedCount:   status.Attempted,
+		CreatedCount:     status.Created,
+		DuplicateCount:   status.Duplicate,
+		InvalidCount:     status.Invalid,
+		QuarantinedCount: status.Quarantined,
+		ErrorCount:       status.Errors,
+		LatestError:      status.LatestError,
 	}
 }
 
@@ -396,6 +473,9 @@ func (r AppleMailSourceRunner) RunSource(ctx context.Context, _ syncengine.Sourc
 				result.Errors += cloudResult.Progress.Error
 				result.RequiresUserAction = result.RequiresUserAction || cloudResult.RequiresUserAction
 				result.RetryEligibleWork = append(result.RetryEligibleWork, cloudResult.PendingSourceMessageIDs...)
+				if err := r.recordBatchProgress(ctx, stream.ID, sourceStream, result, cloudResult, err); err != nil {
+					return result, err
+				}
 				if err != nil {
 					if ctx.Err() != nil {
 						if cloudBatchSucceeded(cloudResult) && cloudResult.Watermark.Version != 0 {
@@ -430,6 +510,34 @@ func (r AppleMailSourceRunner) RunSource(ctx context.Context, _ syncengine.Sourc
 		result.Summary.Diagnostic = streamingTelemetry(scan)
 	}
 	return result, nil
+}
+
+func (r AppleMailSourceRunner) recordBatchProgress(ctx context.Context, streamID string, sourceStream watermark.SourceStream, result syncengine.SourceRunResult, cloudResult cloudsync.RunResult, cloudErr error) error {
+	if r.Deps.ProgressReporter == nil {
+		return nil
+	}
+	latestError := cloudResult.Progress.LastError
+	if latestError == "" && cloudErr != nil {
+		latestError = cloudErr.Error()
+	}
+	context := strings.TrimSpace(cloudResult.Progress.SourceStream)
+	if context == "" {
+		context = strings.TrimSpace(sourceStream.SourceStreamID)
+	}
+	if context == "" {
+		context = strings.TrimSpace(streamID)
+	}
+	return r.Deps.ProgressReporter.RecordProgress(ctx, ProgressEvent{
+		Status:           "Syncing Apple Mail",
+		StreamContext:    context,
+		AttemptedCount:   result.Attempted,
+		CreatedCount:     result.Created,
+		DuplicateCount:   result.Duplicate,
+		InvalidCount:     result.Invalid,
+		QuarantinedCount: result.Quarantined,
+		ErrorCount:       result.Errors,
+		LatestError:      latestError,
+	})
 }
 
 func cloudBatchSucceeded(result cloudsync.RunResult) bool {

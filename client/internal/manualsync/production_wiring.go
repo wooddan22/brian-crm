@@ -21,6 +21,7 @@ type ProductionAppleMailSourceDependencies struct {
 	WatermarkStore   watermark.Store
 	AppleMailAdapter AppleMailAdapter
 	CloudSync        CloudSyncRunner
+	ProgressReporter StatusRecorder
 }
 
 // ProductionAppleMailSourceRunner is the production source runner plus
@@ -76,11 +77,12 @@ func NewProductionAppleMailSourceRunner(deps ProductionAppleMailSourceDependenci
 	}
 
 	sourceRunner := NewAppleMailSourceRunner(AppleMailSourceDependencies{
-		Adapter:        adapter,
-		CloudSync:      cloudRunner,
-		APIURLProvider: deps.APIURLProvider,
-		TokenProvider:  deps.TokenProvider,
-		WatermarkStore: deps.WatermarkStore,
+		Adapter:          adapter,
+		CloudSync:        cloudRunner,
+		APIURLProvider:   deps.APIURLProvider,
+		TokenProvider:    deps.TokenProvider,
+		WatermarkStore:   deps.WatermarkStore,
+		ProgressReporter: deps.ProgressReporter,
 	})
 	runner := syncengine.NewAppleMailSourceAdapter(sourceRunner.RunSource)
 	wiring := productionAppleMailWiring(deps)

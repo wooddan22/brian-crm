@@ -33,6 +33,21 @@ type ScaffoldHarness struct{}
 
 // Run executes one Manual Sync scenario through the scaffold contract.
 func (ScaffoldHarness) Run(ctx context.Context, scenario Scenario) (OutcomeRecord, error) {
+	statusStore := &MemoryStatusStore{}
+	if scenario.LoadPersistedHistory {
+		for _, summary := range scenario.ExistingHistory {
+			if err := statusStore.RecordRunSummary(ctx, summary); err != nil {
+				return OutcomeRecord{}, err
+			}
+		}
+		if !scenario.ManualSyncClicked {
+			return OutcomeRecord{
+				PersistedHistory: statusStore.PersistedHistory(),
+				Diagnostics:      statusStore.AllDiagnostics(),
+				ProgressEvents:   statusStore.ProgressEvents(),
+			}, nil
+		}
+	}
 	if !scenario.ManualSyncClicked {
 		return OutcomeRecord{}, ErrNotImplemented
 	}
@@ -48,7 +63,8 @@ func (ScaffoldHarness) Run(ctx context.Context, scenario Scenario) (OutcomeRecor
 	}
 	store := watermark.Store(&acceptanceWatermarkStore{})
 	deps := CommandDependencies{
-		Readiness: DefaultReadinessChecker{},
+		Readiness:      DefaultReadinessChecker{},
+		StatusRecorder: statusStore,
 	}
 	var wiring Wiring
 	if scenario.ProductionBoot {
@@ -62,6 +78,7 @@ func (ScaffoldHarness) Run(ctx context.Context, scenario Scenario) (OutcomeRecor
 			WatermarkStore:   watermark.NewSQLiteStore(dataDir),
 			AppleMailAdapter: adapter,
 			CloudSync:        cloud,
+			ProgressReporter: statusStore,
 		})
 		if err != nil {
 			return OutcomeRecord{}, err
@@ -71,11 +88,12 @@ func (ScaffoldHarness) Run(ctx context.Context, scenario Scenario) (OutcomeRecor
 		wiring = production.Wiring
 	} else if scenario.APIURL != "" && scenario.PairingToken != "" && scenario.AppleMailAccess == AccessReady && !scenario.ActiveRun {
 		source := NewAppleMailSourceRunner(AppleMailSourceDependencies{
-			Adapter:        adapter,
-			CloudSync:      cloud,
-			APIURLProvider: acceptanceAPIURLProvider(scenario.APIURL),
-			TokenProvider:  acceptanceTokenProvider(scenario.PairingToken),
-			WatermarkStore: store,
+			Adapter:          adapter,
+			CloudSync:        cloud,
+			APIURLProvider:   acceptanceAPIURLProvider(scenario.APIURL),
+			TokenProvider:    acceptanceTokenProvider(scenario.PairingToken),
+			WatermarkStore:   store,
+			ProgressReporter: statusStore,
 		})
 		deps.Coordinator = &acceptanceManualSyncCoordinator{}
 		deps.SourceRunner = source
@@ -99,6 +117,16 @@ func (ScaffoldHarness) Run(ctx context.Context, scenario Scenario) (OutcomeRecor
 			return OutcomeRecord{}, ErrNotImplemented
 		}
 	}
+	for _, diagnostic := range scenario.DiagnosticInputs {
+		if err := statusStore.RecordDiagnostic(ctx, diagnostic); err != nil {
+			return OutcomeRecord{}, err
+		}
+	}
+	for _, progress := range scenario.ProgressScript {
+		if err := statusStore.RecordProgress(ctx, progress); err != nil {
+			return OutcomeRecord{}, err
+		}
+	}
 
 	outcome := OutcomeRecord{
 		RunStarted:                  result.RunStarted,
@@ -111,7 +139,7 @@ func (ScaffoldHarness) Run(ctx context.Context, scenario Scenario) (OutcomeRecor
 		WatermarkAdvancements:       append([]string(nil), cloud.watermarkAdvancements...),
 		SourceAccessRecoveryVisible: result.SourceAccessRecoverable,
 		SourceAccessActions:         append([]string(nil), result.RecoveryActions...),
-		Diagnostics:                 append([]string(nil), result.SanitizedDiagnostics...),
+		Diagnostics:                 append(append([]string(nil), result.SanitizedDiagnostics...), statusStore.AllDiagnostics()...),
 		Outcome:                     result.Outcome,
 		VisibleStatus:               result.VisibleStatus,
 		DeviceUnauthorized:          result.DeviceUnauthorized,
@@ -123,6 +151,8 @@ func (ScaffoldHarness) Run(ctx context.Context, scenario Scenario) (OutcomeRecor
 		ManualSyncDisabled:          result.Status == StatusAlreadyRunning,
 		ActiveRunIntact:             result.Status == StatusAlreadyRunning,
 		Wiring:                      wiring,
+		PersistedHistory:            statusStore.PersistedHistory(),
+		ProgressEvents:              statusStore.ProgressEvents(),
 		LoadedEntireMailbox:         adapter.result.LoadedFullMailboxBeforeEmit,
 		MaxMessagesLoadedAtOnce:     adapter.result.PeakBufferedMessages,
 		CancellationObserved:        result.Outcome == OutcomeCanceled,
@@ -133,7 +163,9 @@ func (ScaffoldHarness) Run(ctx context.Context, scenario Scenario) (OutcomeRecor
 	}
 	if coordinator != nil && coordinator.sourceResult.Summary.Diagnostic == "No new Apple Mail messages to sync" {
 		outcome.VisibleStatus = coordinator.sourceResult.Summary.Diagnostic
-		outcome.PersistedHistory = []RunSummary{{Outcome: OutcomeSucceeded}}
+		if len(outcome.PersistedHistory) == 0 {
+			outcome.PersistedHistory = []RunSummary{{Outcome: OutcomeSucceeded}}
+		}
 	}
 	if outcome.Outcome == "" && result.Status == StatusAccepted {
 		outcome.Outcome = OutcomeSucceeded
@@ -167,13 +199,35 @@ func (c *acceptanceManualSyncCoordinator) StartRun(ctx context.Context, req sync
 			outcome = syncengine.OutcomeCanceled
 		}
 	}
+	startedAt := time.Now().UTC()
+	finishedAt := startedAt
+	status := syncengine.StatusSnapshot{
+		State:        syncengine.RunStateSyncing,
+		Trigger:      req.Trigger,
+		StartedAt:    startedAt,
+		ActiveSource: syncengine.SourceAppleMail,
+		Attempted:    sourceResult.Attempted,
+		Created:      sourceResult.Created,
+		Duplicate:    sourceResult.Duplicate,
+		Invalid:      sourceResult.Invalid,
+		Quarantined:  sourceResult.Quarantined,
+		Errors:       sourceResult.Errors,
+		Sources:      []syncengine.SourceSummary{sourceResult.Summary},
+	}
+	if sourceResult.Summary.Diagnostic != "" {
+		status.LatestError = sourceResult.Summary.Diagnostic
+	}
 	return syncengine.RunResult{
 		Outcome:            outcome,
 		Trigger:            req.Trigger,
+		StartedAt:          startedAt,
+		FinishedAt:         finishedAt,
+		SourceSummaries:    []syncengine.SourceSummary{sourceResult.Summary},
 		DurableWatermark:   sourceResult.DurableWatermark,
 		SharedBlocker:      sourceResult.SharedBlocker,
 		RequiresUserAction: sourceResult.RequiresUserAction,
 		RetryEligibleWork:  append([]string(nil), sourceResult.RetryEligibleWork...),
+		Status:             status,
 	}, nil
 }
 
