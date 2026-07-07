@@ -41,6 +41,14 @@
   verification: `go test ./internal/manualsync ./internal/cloudsync ./internal/syncengine ./internal/watermark` passed; Phase 4 acceptance subset passed; `DESKTOP_APPLE_MAIL_MANUAL_SYNC_ACCEPTANCE=1 go test ./...` passed all non-manual-sync packages with only AC-12, AC-14, and AC-17 still failing for Phase 5 progress/history behavior.
   deviations: none
   commit: 20f14b7 Implement manual sync failure isolation
+- phase: Phase 5 - Progress, Sanitized Diagnostics, And Persisted Run History
+  status: complete
+  built: Compact progress snapshots, per-batch progress events, bounded last-50 run history, run summaries, and sanitizer-backed diagnostic surfaces.
+  tests_added: client/internal/manualsync/status_phase5_test.go.
+  acceptance: AC-3, AC-12, AC-14, AC-17, and AC-18 verified; all 19 manual-sync acceptance tests pass.
+  verification: `go test ./internal/manualsync ./internal/syncengine ./internal/appshell ./internal/appui ./internal/wailsshell` passed; `DESKTOP_APPLE_MAIL_MANUAL_SYNC_ACCEPTANCE=1 go test ./tests/acceptance -run DesktopAppleMailManualSync` passed; `DESKTOP_APPLE_MAIL_MANUAL_SYNC_ACCEPTANCE=1 go test ./...` passed.
+  deviations: none
+  commit: 679a0b6 Implement manual sync progress history diagnostics
 
 ## Soft Flags
 - type: interface-fix
