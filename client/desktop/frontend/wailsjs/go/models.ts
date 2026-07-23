@@ -192,30 +192,167 @@ export namespace appui {
 
 }
 
-export namespace wailsshell {
+export namespace manualsync {
 	
-	export class ManualSyncResult {
-	    Visible: boolean;
-	    Placeholder: boolean;
-	    ScanWork: number;
-	    ExtractWork: number;
-	    UploadWork: number;
-	    ScheduledSyncWork: number;
+	export class ProgressEvent {
+	    Status: string;
+	    StreamContext: string;
+	    AttemptedCount: number;
+	    CreatedCount: number;
+	    DuplicateCount: number;
+	    InvalidCount: number;
+	    QuarantinedCount: number;
+	    ErrorCount: number;
+	    LatestError: string;
 	
 	    static createFrom(source: any = {}) {
-	        return new ManualSyncResult(source);
+	        return new ProgressEvent(source);
 	    }
 	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
-	        this.Visible = source["Visible"];
-	        this.Placeholder = source["Placeholder"];
-	        this.ScanWork = source["ScanWork"];
-	        this.ExtractWork = source["ExtractWork"];
-	        this.UploadWork = source["UploadWork"];
-	        this.ScheduledSyncWork = source["ScheduledSyncWork"];
+	        this.Status = source["Status"];
+	        this.StreamContext = source["StreamContext"];
+	        this.AttemptedCount = source["AttemptedCount"];
+	        this.CreatedCount = source["CreatedCount"];
+	        this.DuplicateCount = source["DuplicateCount"];
+	        this.InvalidCount = source["InvalidCount"];
+	        this.QuarantinedCount = source["QuarantinedCount"];
+	        this.ErrorCount = source["ErrorCount"];
+	        this.LatestError = source["LatestError"];
 	    }
 	}
+	export class StreamSummary {
+	    ID: string;
+	    AttemptedCount: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new StreamSummary(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.ID = source["ID"];
+	        this.AttemptedCount = source["AttemptedCount"];
+	    }
+	}
+	export class RunSummary {
+	    ID: string;
+	    // Go type: time
+	    StartedAt: any;
+	    // Go type: time
+	    EndedAt: any;
+	    Outcome: string;
+	    SourceSummaries: StreamSummary[];
+	    AttemptedCount: number;
+	    CreatedCount: number;
+	    DuplicateCount: number;
+	    InvalidCount: number;
+	    QuarantinedCount: number;
+	    ErrorCount: number;
+	    Watermark: string;
+	    RetryEligibleCount: number;
+	    SanitizedErrors: string[];
+	
+	    static createFrom(source: any = {}) {
+	        return new RunSummary(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.ID = source["ID"];
+	        this.StartedAt = this.convertValues(source["StartedAt"], null);
+	        this.EndedAt = this.convertValues(source["EndedAt"], null);
+	        this.Outcome = source["Outcome"];
+	        this.SourceSummaries = this.convertValues(source["SourceSummaries"], StreamSummary);
+	        this.AttemptedCount = source["AttemptedCount"];
+	        this.CreatedCount = source["CreatedCount"];
+	        this.DuplicateCount = source["DuplicateCount"];
+	        this.InvalidCount = source["InvalidCount"];
+	        this.QuarantinedCount = source["QuarantinedCount"];
+	        this.ErrorCount = source["ErrorCount"];
+	        this.Watermark = source["Watermark"];
+	        this.RetryEligibleCount = source["RetryEligibleCount"];
+	        this.SanitizedErrors = source["SanitizedErrors"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	export class Result {
+	    Status: string;
+	    Outcome: string;
+	    VisibleStatus: string;
+	    Progress: ProgressEvent;
+	    History: RunSummary;
+	    RequiresAction: boolean;
+	    Blockers: string[];
+	    RecoveryActions: string[];
+	    SanitizedDiagnostics: string[];
+	    CurrentWatermark: string;
+	    RunStarted: boolean;
+	    Rejected: boolean;
+	    SourceAccessRecoverable: boolean;
+	    DeviceUnauthorized: boolean;
+	    RetryEligibleWork: string[];
+	
+	    static createFrom(source: any = {}) {
+	        return new Result(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.Status = source["Status"];
+	        this.Outcome = source["Outcome"];
+	        this.VisibleStatus = source["VisibleStatus"];
+	        this.Progress = this.convertValues(source["Progress"], ProgressEvent);
+	        this.History = this.convertValues(source["History"], RunSummary);
+	        this.RequiresAction = source["RequiresAction"];
+	        this.Blockers = source["Blockers"];
+	        this.RecoveryActions = source["RecoveryActions"];
+	        this.SanitizedDiagnostics = source["SanitizedDiagnostics"];
+	        this.CurrentWatermark = source["CurrentWatermark"];
+	        this.RunStarted = source["RunStarted"];
+	        this.Rejected = source["Rejected"];
+	        this.SourceAccessRecoverable = source["SourceAccessRecoverable"];
+	        this.DeviceUnauthorized = source["DeviceUnauthorized"];
+	        this.RetryEligibleWork = source["RetryEligibleWork"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	
 
 }
 
