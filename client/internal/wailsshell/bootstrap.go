@@ -14,7 +14,10 @@ import (
 	"salesdeal/client/internal/appstate"
 	"salesdeal/client/internal/appui"
 	"salesdeal/client/internal/auth"
+	"salesdeal/client/internal/manualsync"
 	"salesdeal/client/internal/sourceaccess"
+	"salesdeal/client/internal/syncengine"
+	"salesdeal/client/internal/watermark"
 
 	"github.com/wailsapp/wails/v2"
 	wailsoptions "github.com/wailsapp/wails/v2/pkg/options"
@@ -36,8 +39,9 @@ type BootstrapOptions struct {
 // DesktopRuntime is the native shell runtime surface that Wails `main.go` and
 // the acceptance harness both depend on.
 type DesktopRuntime struct {
-	Presenter appui.Presenter
-	Options   BootstrapOptions
+	Presenter                appui.Presenter
+	Options                  BootstrapOptions
+	manualSyncWiringEvidence manualsync.ProductionWiringEvidence
 }
 
 // NewDesktopRuntime constructs the native utility runtime around the real
@@ -57,6 +61,7 @@ func NewDesktopRuntime(ctx context.Context, options BootstrapOptions) (*DesktopR
 	sourceStore := sourceaccess.Store(stateSQLite)
 	tokenStore := tokenStoreFor(normalized)
 	accessChecker := sourceaccess.Checker(sourceaccess.ProbeChecker{})
+	watermarkStore := watermark.NewSQLiteStore(normalized.ConfigDir)
 
 	switch normalizeStartupFailure(normalized.ForcedStartupFailure) {
 	case "config":
@@ -71,6 +76,15 @@ func NewDesktopRuntime(ctx context.Context, options BootstrapOptions) (*DesktopR
 		accessChecker = failingAccessChecker{err: errors.New("access check failed")}
 	}
 
+	manualSyncSource, err := manualsync.NewProductionAppleMailSourceRunner(manualsync.ProductionAppleMailSourceDependencies{
+		APIURLProvider: configAPIURLProvider{store: configStore},
+		TokenProvider:  tokenStore,
+		WatermarkStore: watermarkStore,
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	app := appshell.NewApp(appshell.Dependencies{
 		ConfigStore: configStore,
 		StateStore:  stateStore,
@@ -80,13 +94,24 @@ func NewDesktopRuntime(ctx context.Context, options BootstrapOptions) (*DesktopR
 			Store:          sourceStore,
 			SettingsOpener: sourceaccess.NewDefaultSettingsOpener(),
 		},
-		AppVersion: normalized.AppName,
+		SyncSources: []syncengine.SourceRunner{manualSyncSource.Runner},
+		AppVersion:  normalized.AppName,
 	})
 
 	return &DesktopRuntime{
-		Presenter: appui.Presenter{App: app, AccessApp: app},
-		Options:   normalized,
+		Presenter:                appui.Presenter{App: app, AccessApp: app},
+		Options:                  normalized,
+		manualSyncWiringEvidence: manualSyncSource.Evidence,
 	}, nil
+}
+
+// ManualSyncWiringEvidence reports how production Manual Sync was wired without
+// exposing private bootstrap helpers or sensitive values.
+func (r *DesktopRuntime) ManualSyncWiringEvidence() manualsync.ProductionWiringEvidence {
+	if r == nil {
+		return manualsync.ProductionWiringEvidence{}
+	}
+	return r.manualSyncWiringEvidence
 }
 
 // RunDesktopApp starts the Wails desktop app using the configured runtime.
@@ -176,6 +201,21 @@ func (missingTokenStore) DeviceToken() (string, error) {
 
 func (missingTokenStore) DeleteDeviceToken() error {
 	return auth.ErrDeviceTokenNotFound
+}
+
+type configAPIURLProvider struct {
+	store appsettings.Store
+}
+
+func (p configAPIURLProvider) APIBaseURL(ctx context.Context) (string, error) {
+	if p.store == nil {
+		return "", nil
+	}
+	cfg, err := p.store.Load(ctx)
+	if err != nil {
+		return "", err
+	}
+	return cfg.APIURL, nil
 }
 
 type failingConfigStore struct {

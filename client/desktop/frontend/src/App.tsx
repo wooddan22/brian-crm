@@ -1,7 +1,6 @@
-import { useEffect, useMemo, useState, type ChangeEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import {
   DesktopApp,
-  defaultManualSyncPlaceholder,
   sanitizeDisplayText,
   sanitizeErrorMessage,
   type AccessChecklistViewModel,
@@ -13,13 +12,13 @@ import {
 export interface UtilityViewState {
   shell: ShellViewModel;
   access: AccessChecklistViewModel;
-  manualSyncPlaceholder: ManualSyncResult;
+  manualSyncResult?: ManualSyncResult;
   diagnostics?: string;
   error?: string;
 }
 
 export async function loadStartupState(): Promise<UtilityViewState> {
-  const [shell, access, manualSyncPlaceholder] = await Promise.all([
+  const [shell, access] = await Promise.all([
     DesktopApp.Startup().catch((error: unknown) => ({
       ...emptyShell,
       diagnostics: {
@@ -34,13 +33,11 @@ export async function loadStartupState(): Promise<UtilityViewState> {
       diagnostics: sanitizeErrorMessage(error),
       recoverableError: true,
     })),
-    DesktopApp.ManualSync().catch(() => defaultManualSyncPlaceholder()),
   ]);
 
   return {
     shell,
     access,
-    manualSyncPlaceholder,
     diagnostics: sanitizeDisplayText(shell.diagnostics.lastSanitizedError || access.diagnostics),
     error: sanitizeDisplayText(shell.diagnostics.lastSanitizedError || access.diagnostics || "") || undefined,
   };
@@ -50,12 +47,12 @@ export function App() {
   const [view, setView] = useState<UtilityViewState>({
     shell: emptyShell,
     access: emptyAccess,
-    manualSyncPlaceholder: defaultManualSyncPlaceholder(),
   });
   const [apiURL, setAPIURL] = useState("");
   const [pairingCode, setPairingCode] = useState("");
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [lastAction, setLastAction] = useState("Ready");
+  const manualSyncActiveRef = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -135,6 +132,34 @@ export function App() {
     }
   };
 
+  const runManualSync = async () => {
+    if (busyAction !== null || manualSyncActiveRef.current) {
+      return;
+    }
+    manualSyncActiveRef.current = true;
+    setBusyAction("Manual Sync");
+    try {
+      const result = await DesktopApp.ManualSync();
+      const latestDiagnostics = manualSyncDiagnostics(result);
+      setView((current: UtilityViewState) => ({
+        ...current,
+        manualSyncResult: result,
+        diagnostics: latestDiagnostics || current.diagnostics,
+        error: result.rejected || result.requiresAction || result.progress.errorCount > 0 ? latestDiagnostics : undefined,
+      }));
+      setLastAction(result.visibleStatus || result.progress.status || "Manual Sync complete");
+    } catch (error) {
+      setView((current: UtilityViewState) => ({
+        ...current,
+        diagnostics: sanitizeErrorMessage(error),
+        error: sanitizeErrorMessage(error),
+      }));
+    } finally {
+      manualSyncActiveRef.current = false;
+      setBusyAction(null);
+    }
+  };
+
   const copyDiagnostics = async () => {
     setBusyAction("Copy Diagnostics");
     try {
@@ -152,7 +177,18 @@ export function App() {
     }
   };
 
-  const manualSyncPlaceholder = view.manualSyncPlaceholder;
+  const manualSyncGateBlockedReason = useMemo(
+    () => manualSyncBlockedReason(view.shell, view.access, busyAction),
+    [view.shell, view.access, busyAction],
+  );
+  const manualSyncDisabled = manualSyncGateBlockedReason !== undefined;
+  const manualSyncResult = view.manualSyncResult;
+  const manualSyncStatusText =
+    manualSyncResult?.progress.status ||
+    manualSyncResult?.visibleStatus ||
+    manualSyncGateBlockedReason ||
+    "Manual Sync ready";
+  const manualSyncLatestError = manualSyncResult ? manualSyncDiagnostics(manualSyncResult) : "";
 
   return (
     <main className="utility-shell compact-utility-grid" aria-label="Local Sync Utility">
@@ -241,14 +277,31 @@ export function App() {
       </section>
 
       <section className="panel sync-panel" aria-label="Sync">
-        <h2>Background Sync</h2>
+        <h2>Sync</h2>
+        <p className="status-text">{manualSyncStatusText}</p>
+        {manualSyncResult ? (
+          <div className="manual-sync-progress" aria-live="polite">
+            <span>Attempted {manualSyncResult.progress.attemptedCount}</span>
+            <span>Created {manualSyncResult.progress.createdCount}</span>
+            <span>Duplicates {manualSyncResult.progress.duplicateCount}</span>
+            <span>Errors {manualSyncResult.progress.errorCount}</span>
+          </div>
+        ) : null}
+        {manualSyncResult ? (
+          <p className="manual-sync-latest">
+            Latest result: {manualSyncResult.history.outcome || manualSyncResult.outcome || manualSyncResult.status}
+            {manualSyncResult.history.watermark ? ` - ${manualSyncResult.history.watermark}` : ""}
+          </p>
+        ) : null}
+        {manualSyncLatestError ? <p className="recoverable">{manualSyncLatestError}</p> : null}
         <div className="button-row">
           <button
             type="button"
-            onClick={() => void DesktopApp.ManualSync()}
-            disabled
-            aria-disabled="true"
-            title={manualSyncPlaceholder.placeholder ? "Manual Sync is a placeholder in this scaffold." : undefined}
+            onClick={() => void runManualSync()}
+            disabled={manualSyncDisabled}
+            aria-disabled={manualSyncDisabled}
+            aria-busy={busyAction === "Manual Sync"}
+            title={manualSyncGateBlockedReason}
           >
             Manual Sync
           </button>
@@ -323,4 +376,58 @@ const emptyAccess: AccessChecklistViewModel = {
 
 function fieldValue(fields: ShellField[], id: string): string {
   return fields.find((field) => field.id === id)?.value ?? "";
+}
+
+function manualSyncBlockedReason(
+  shell: ShellViewModel,
+  access: AccessChecklistViewModel,
+  busyAction: string | null,
+): string | undefined {
+  if (busyAction === "Manual Sync") {
+    return "Manual Sync is running";
+  }
+  if (busyAction !== null) {
+    return `${busyAction} is running`;
+  }
+  if (fieldValue(shell.fields, "api_url").trim() === "") {
+    return "Save Cloud API URL";
+  }
+  if (!appleMailAccessReady(access)) {
+    return access.topLevelStatus || "Check Apple Mail access";
+  }
+  return undefined;
+}
+
+function appleMailAccessReady(access: AccessChecklistViewModel): boolean {
+  const topLevel = access.topLevelStatus.toLowerCase();
+  if (
+    access.recoverableError ||
+    topLevel.includes("not checked") ||
+    topLevel.includes("needed") ||
+    topLevel.includes("partial") ||
+    topLevel.includes("unavailable")
+  ) {
+    return false;
+  }
+  const appleMail = access.sources.find((source) => source.source.toLowerCase().includes("apple"));
+  return appleMail ? appleMail.state.toLowerCase() === "ready" : topLevel === "ready";
+}
+
+function manualSyncDiagnostics(result: ManualSyncResult): string {
+  const latest =
+    result.progress.latestError ||
+    lastText(result.sanitizedDiagnostics) ||
+    lastText(result.history.sanitizedErrors) ||
+    (result.rejected ? result.visibleStatus : "");
+  return sanitizeDisplayText(latest);
+}
+
+function lastText(values: string[]): string {
+  for (let index = values.length - 1; index >= 0; index -= 1) {
+    const value = values[index].trim();
+    if (value !== "") {
+      return value;
+    }
+  }
+  return "";
 }

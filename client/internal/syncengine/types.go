@@ -47,10 +47,11 @@ const (
 type SourceStatus string
 
 const (
-	SourceSucceeded SourceStatus = "succeeded"
-	SourceFailed    SourceStatus = "failed"
-	SourceSkipped   SourceStatus = "skipped"
-	SourceCanceled  SourceStatus = "canceled"
+	SourceSucceeded      SourceStatus = "succeeded"
+	SourcePartialFailure SourceStatus = "partial_failure"
+	SourceFailed         SourceStatus = "failed"
+	SourceSkipped        SourceStatus = "skipped"
+	SourceCanceled       SourceStatus = "canceled"
 )
 
 // Outcome is the terminal outcome for a global sync run or rejected trigger.

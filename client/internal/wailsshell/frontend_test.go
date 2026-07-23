@@ -44,24 +44,114 @@ func TestInspectDesktopFrontendFindsCompactUtilitySurface(t *testing.T) {
 	}
 }
 
-func TestDesktopFrontendManualSyncIsVisiblePlaceholderOnly(t *testing.T) {
+func TestDesktopFrontendManualSyncUsesProductionBoundary(t *testing.T) {
 	t.Parallel()
 
 	raw := readFrontendSource(t, "src", "App.tsx")
 	for _, want := range []string{
 		"Manual Sync",
-		"manualSyncPlaceholder",
 		"DesktopApp.ManualSync",
-		"disabled",
+		"runManualSync",
+		"manualSyncResult",
+		"manualSyncGateBlockedReason",
+		"manualSyncDisabled",
 	} {
 		if !strings.Contains(raw, want) {
-			t.Fatalf("App.tsx missing manual sync placeholder signal %q", want)
+			t.Fatalf("App.tsx missing manual sync production signal %q", want)
 		}
 	}
-	for _, forbidden := range []string{"scan", "extract", "upload", "schedule"} {
-		if strings.Contains(strings.ToLower(raw), forbidden) {
-			t.Fatalf("App.tsx contains forbidden manual sync work term %q", forbidden)
+	if strings.Count(raw, "DesktopApp.ManualSync()") != 1 {
+		t.Fatalf("App.tsx should call DesktopApp.ManualSync() only from the user action, got %d calls", strings.Count(raw, "DesktopApp.ManualSync()"))
+	}
+	for _, forbidden := range []string{
+		"manualSyncPlaceholder",
+		"defaultManualSyncPlaceholder",
+		"Manual Sync is a placeholder",
+	} {
+		if strings.Contains(raw, forbidden) {
+			t.Fatalf("App.tsx still contains placeholder manual sync term %q", forbidden)
 		}
+	}
+}
+
+func TestDesktopFrontendManualSyncPreventsDuplicateRunsAndRendersProgress(t *testing.T) {
+	t.Parallel()
+
+	raw := readFrontendSource(t, "src", "App.tsx")
+	for _, want := range []string{
+		`busyAction === "Manual Sync"`,
+		"manualSyncActiveRef",
+		"manualSyncDisabled",
+		"aria-busy={busyAction === \"Manual Sync\"}",
+		"title={manualSyncGateBlockedReason}",
+		`void runManualSync()`,
+		"manual-sync-progress",
+		"manual-sync-latest",
+		"manualSyncStatusText",
+		"manualSyncLatestError",
+		"sanitizedDiagnostics",
+	} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("App.tsx missing Manual Sync UI behavior signal %q", want)
+		}
+	}
+}
+
+func TestDesktopFrontendManualSyncBindingNormalizesRealResult(t *testing.T) {
+	t.Parallel()
+
+	raw := readFrontendSource(t, "src", "wails-bindings.ts")
+	for _, want := range []string{
+		"export interface ManualSyncResult",
+		"status: string",
+		"outcome: string",
+		"visibleStatus: string",
+		"progress: ManualSyncProgressEvent",
+		"history: ManualSyncRunSummary",
+		"requiresAction: boolean",
+		"blockers: string[]",
+		"recoveryActions: string[]",
+		"sanitizedDiagnostics: string[]",
+		"currentWatermark: string",
+		"runStarted: boolean",
+		"rejected: boolean",
+		"sourceAccessRecoverable: boolean",
+		"deviceUnauthorized: boolean",
+		"retryEligibleWork: string[]",
+		"normalizeManualSyncProgress",
+		"normalizeManualSyncHistory",
+		"sanitizeManualSyncResult",
+	} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("wails-bindings.ts missing real Manual Sync result signal %q", want)
+		}
+	}
+	for _, forbidden := range []string{"placeholder", "scanWork", "extractWork", "uploadWork", "scheduledSyncWork"} {
+		if strings.Contains(raw, forbidden) {
+			t.Fatalf("wails-bindings.ts still contains placeholder Manual Sync field %q", forbidden)
+		}
+	}
+}
+
+func TestDesktopFrontendStartBackgroundSyncRemainsPreferenceOnly(t *testing.T) {
+	t.Parallel()
+
+	raw := readFrontendSource(t, "src", "App.tsx")
+	for _, want := range []string{
+		`runShellAction("Start Background Sync", DesktopApp.StartBackgroundSync)`,
+		`runShellAction("Stop Background Sync", DesktopApp.StopBackgroundSync)`,
+	} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("App.tsx missing background preference action %q", want)
+		}
+	}
+	startIndex := strings.Index(raw, `runShellAction("Start Background Sync", DesktopApp.StartBackgroundSync)`)
+	manualIndex := strings.Index(raw, "DesktopApp.ManualSync()")
+	if startIndex == -1 || manualIndex == -1 {
+		t.Fatalf("App.tsx missing Start Background Sync or Manual Sync call")
+	}
+	if strings.Contains(raw[startIndex:min(len(raw), startIndex+240)], "ManualSync") {
+		t.Fatal("Start Background Sync UI path appears to call Manual Sync")
 	}
 }
 

@@ -1,5 +1,7 @@
 package wailsshell
 
+import "salesdeal/client/internal/manualsync"
+
 // Action identifies a Wails shell acceptance or harness scenario.
 type Action string
 
@@ -30,44 +32,43 @@ type Scenario struct {
 // Outcome is the observable desktop-shell result used by acceptance tests.
 // Surfaces in this type must be sanitized before they are returned.
 type Outcome struct {
-	CommandStarted         bool
-	CommandExitedCleanly   bool
-	PrerequisiteSkipped    bool
-	PrerequisiteReason     string
-	AppWindowOpened        bool
-	MacOSAppBundlePath     string
-	RenderedTexts          []string
-	RenderedControls       []string
-	RenderedStatuses       []string
-	RenderedDiagnostics    string
-	RenderedErrors         []string
-	PresenterDelegations   []string
-	DirectUtilityActions   []string
-	ManualSyncVisible      bool
-	ManualSyncPlaceholder  bool
-	ScanWork               int
-	ExtractWork            int
-	UploadWork             int
-	ScheduledSyncWork      int
-	CompactUtilityLayout   bool
-	CRMExperienceShown     bool
-	NavigationTargets      []string
-	Crashed                bool
-	BlankWindow            bool
-	RecoverableStatusShown bool
-	ControlsRemainUsable   bool
+	CommandStarted              bool
+	CommandExitedCleanly        bool
+	PrerequisiteSkipped         bool
+	PrerequisiteReason          string
+	AppWindowOpened             bool
+	MacOSAppBundlePath          string
+	RenderedTexts               []string
+	RenderedControls            []string
+	RenderedStatuses            []string
+	RenderedDiagnostics         string
+	RenderedErrors              []string
+	PresenterDelegations        []string
+	DirectUtilityActions        []string
+	ManualSyncVisible           bool
+	ManualSyncPlaceholder       bool
+	ManualSyncStatus            string
+	ManualSyncOutcome           string
+	ManualSyncRejected          bool
+	ManualSyncRequiresAction    bool
+	ManualSyncProgressStatus    string
+	ManualSyncProgressAttempted int
+	ManualSyncLatestError       string
+	ScanWork                    int
+	ExtractWork                 int
+	UploadWork                  int
+	ScheduledSyncWork           int
+	CompactUtilityLayout        bool
+	CRMExperienceShown          bool
+	NavigationTargets           []string
+	Crashed                     bool
+	BlankWindow                 bool
+	RecoverableStatusShown      bool
+	ControlsRemainUsable        bool
 }
 
-// ManualSyncResult describes the intentionally non-executing manual sync
-// scaffold control. Implementations must keep all work counters at zero.
-type ManualSyncResult struct {
-	Visible           bool
-	Placeholder       bool
-	ScanWork          int
-	ExtractWork       int
-	UploadWork        int
-	ScheduledSyncWork int
-}
+// ManualSyncResult is the Wails-visible Manual Sync command result.
+type ManualSyncResult = manualsync.Result
 
 // FrontendInspection reports desktop frontend source-scope findings.
 type FrontendInspection struct {

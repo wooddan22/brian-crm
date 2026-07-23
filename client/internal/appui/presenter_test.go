@@ -10,6 +10,7 @@ import (
 
 	"salesdeal/client/internal/appshell"
 	"salesdeal/client/internal/appstate"
+	"salesdeal/client/internal/manualsync"
 )
 
 func TestPresenterRenderShowsCompactUtilitySurface(t *testing.T) {
@@ -106,6 +107,28 @@ func TestPresenterCommandBindingsDelegateAndRenderUpdatedState(t *testing.T) {
 			}
 			assertNoUtilityShellForbiddenText(t, shell)
 		})
+	}
+}
+
+func TestPresenterManualSyncDelegatesToAppFacade(t *testing.T) {
+	app := &recordingShellApp{
+		manualSync: manualsync.Result{
+			Status:        manualsync.StatusBlocked,
+			VisibleStatus: "Manual Sync blocked",
+			Blockers:      []manualsync.Blocker{manualsync.BlockerMissingAPIURL},
+		},
+	}
+
+	result, err := (Presenter{App: app}).ManualSync(context.Background())
+	if err != nil {
+		t.Fatalf("ManualSync() error = %v", err)
+	}
+
+	if !slices.Contains(app.calls, "manual_sync") {
+		t.Fatalf("calls = %#v, missing manual_sync", app.calls)
+	}
+	if result.Status != manualsync.StatusBlocked || !slices.Contains(result.Blockers, manualsync.BlockerMissingAPIURL) {
+		t.Fatalf("result = %#v, want blocked app facade result", result)
 	}
 }
 
@@ -217,9 +240,10 @@ func shellStrings(shell ShellViewModel) []string {
 }
 
 type recordingShellApp struct {
-	vm    appshell.ViewModel
-	err   error
-	calls []string
+	vm         appshell.ViewModel
+	err        error
+	manualSync manualsync.Result
+	calls      []string
 }
 
 func (a *recordingShellApp) LoadStartupView(ctx context.Context) (appshell.ViewModel, error) {
@@ -250,6 +274,11 @@ func (a *recordingShellApp) StartBackgroundSync(ctx context.Context) (appshell.V
 func (a *recordingShellApp) StopBackgroundSync(ctx context.Context) (appshell.ViewModel, error) {
 	a.calls = append(a.calls, "stop")
 	return a.vm, a.err
+}
+
+func (a *recordingShellApp) ManualSync(ctx context.Context) (manualsync.Result, error) {
+	a.calls = append(a.calls, "manual_sync")
+	return a.manualSync, a.err
 }
 
 func (a *recordingShellApp) Disconnect(ctx context.Context) (appshell.ViewModel, error) {

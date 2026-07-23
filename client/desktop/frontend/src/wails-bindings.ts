@@ -48,13 +48,54 @@ export interface AccessChecklistViewModel {
   accessibilityLabels: string[];
 }
 
+export interface ManualSyncProgressEvent {
+  status: string;
+  streamContext: string;
+  attemptedCount: number;
+  createdCount: number;
+  duplicateCount: number;
+  invalidCount: number;
+  quarantinedCount: number;
+  errorCount: number;
+  latestError: string;
+}
+
+export interface ManualSyncStreamSummary {
+  id: string;
+  attemptedCount: number;
+}
+
+export interface ManualSyncRunSummary {
+  id: string;
+  outcome: string;
+  sourceSummaries: ManualSyncStreamSummary[];
+  attemptedCount: number;
+  createdCount: number;
+  duplicateCount: number;
+  invalidCount: number;
+  quarantinedCount: number;
+  errorCount: number;
+  watermark: string;
+  retryEligibleCount: number;
+  sanitizedErrors: string[];
+}
+
 export interface ManualSyncResult {
-  visible: boolean;
-  placeholder: boolean;
-  scanWork: number;
-  extractWork: number;
-  uploadWork: number;
-  scheduledSyncWork: number;
+  status: string;
+  outcome: string;
+  visibleStatus: string;
+  progress: ManualSyncProgressEvent;
+  history: ManualSyncRunSummary;
+  requiresAction: boolean;
+  blockers: string[];
+  recoveryActions: string[];
+  sanitizedDiagnostics: string[];
+  currentWatermark: string;
+  runStarted: boolean;
+  rejected: boolean;
+  sourceAccessRecoverable: boolean;
+  deviceUnauthorized: boolean;
+  retryEligibleWork: string[];
 }
 
 type GeneratedBoundApp = {
@@ -124,7 +165,7 @@ export const DesktopApp = {
     return sanitizeShellViewModel(normalizeShellViewModel(await generatedBoundApp().Disconnect()));
   },
   async ManualSync(): Promise<ManualSyncResult> {
-    return normalizeManualSyncResult(await generatedBoundApp().ManualSync());
+    return sanitizeManualSyncResult(normalizeManualSyncResult(await generatedBoundApp().ManualSync()));
   },
 };
 
@@ -138,7 +179,9 @@ export function sanitizeDisplayText(text: string, sensitiveValues: string[] = []
   return sanitized
     .replace(bearerTokenPattern, redacted)
     .replace(pairingCodePattern, redacted)
-    .replace(tokenLikePattern, redacted);
+    .replace(tokenLikePattern, redacted)
+    .replace(/(?:\/Users\/[^\s]+|[A-Za-z]:\\[^\s]+)/g, redacted)
+    .replace(/\b(?:Subject|From|Body|Message-ID):[^\n\r]*/gi, redacted);
 }
 
 export function sanitizeErrorMessage(error: unknown, sensitiveValues: string[] = []): string {
@@ -146,17 +189,6 @@ export function sanitizeErrorMessage(error: unknown, sensitiveValues: string[] =
     return sanitizeDisplayText(error.message, sensitiveValues);
   }
   return sanitizeDisplayText(String(error || "Recoverable desktop state unavailable"), sensitiveValues);
-}
-
-export function defaultManualSyncPlaceholder(): ManualSyncResult {
-  return {
-    visible: true,
-    placeholder: true,
-    scanWork: 0,
-    extractWork: 0,
-    uploadWork: 0,
-    scheduledSyncWork: 0,
-  };
 }
 
 function generatedBoundApp(): GeneratedBoundApp {
@@ -240,12 +272,97 @@ function normalizeAccessSourceRow(raw: unknown): AccessSourceRow {
 function normalizeManualSyncResult(raw: unknown): ManualSyncResult {
   const value = objectValue(raw);
   return {
-    visible: booleanValue(value.visible ?? value.Visible),
-    placeholder: booleanValue(value.placeholder ?? value.Placeholder),
-    scanWork: numberValue(value.scanWork ?? value.ScanWork),
-    extractWork: numberValue(value.extractWork ?? value.ExtractWork),
-    uploadWork: numberValue(value.uploadWork ?? value.UploadWork),
-    scheduledSyncWork: numberValue(value.scheduledSyncWork ?? value.ScheduledSyncWork),
+    status: stringValue(value.status ?? value.Status),
+    outcome: stringValue(value.outcome ?? value.Outcome),
+    visibleStatus: stringValue(value.visibleStatus ?? value.VisibleStatus),
+    progress: normalizeManualSyncProgress(value.progress ?? value.Progress),
+    history: normalizeManualSyncHistory(value.history ?? value.History),
+    requiresAction: booleanValue(value.requiresAction ?? value.RequiresAction),
+    blockers: arrayValue(value.blockers ?? value.Blockers).map((item) => stringValue(item)),
+    recoveryActions: arrayValue(value.recoveryActions ?? value.RecoveryActions).map((item) => stringValue(item)),
+    sanitizedDiagnostics: arrayValue(value.sanitizedDiagnostics ?? value.SanitizedDiagnostics).map((item) =>
+      stringValue(item),
+    ),
+    currentWatermark: stringValue(value.currentWatermark ?? value.CurrentWatermark),
+    runStarted: booleanValue(value.runStarted ?? value.RunStarted),
+    rejected: booleanValue(value.rejected ?? value.Rejected),
+    sourceAccessRecoverable: booleanValue(value.sourceAccessRecoverable ?? value.SourceAccessRecoverable),
+    deviceUnauthorized: booleanValue(value.deviceUnauthorized ?? value.DeviceUnauthorized),
+    retryEligibleWork: arrayValue(value.retryEligibleWork ?? value.RetryEligibleWork).map((item) =>
+      stringValue(item),
+    ),
+  };
+}
+
+function normalizeManualSyncProgress(raw: unknown): ManualSyncProgressEvent {
+  const value = objectValue(raw);
+  return {
+    status: stringValue(value.status ?? value.Status),
+    streamContext: stringValue(value.streamContext ?? value.StreamContext),
+    attemptedCount: numberValue(value.attemptedCount ?? value.AttemptedCount),
+    createdCount: numberValue(value.createdCount ?? value.CreatedCount),
+    duplicateCount: numberValue(value.duplicateCount ?? value.DuplicateCount),
+    invalidCount: numberValue(value.invalidCount ?? value.InvalidCount),
+    quarantinedCount: numberValue(value.quarantinedCount ?? value.QuarantinedCount),
+    errorCount: numberValue(value.errorCount ?? value.ErrorCount),
+    latestError: stringValue(value.latestError ?? value.LatestError),
+  };
+}
+
+function normalizeManualSyncHistory(raw: unknown): ManualSyncRunSummary {
+  const value = objectValue(raw);
+  return {
+    id: stringValue(value.id ?? value.ID),
+    outcome: stringValue(value.outcome ?? value.Outcome),
+    sourceSummaries: arrayValue(value.sourceSummaries ?? value.SourceSummaries).map(normalizeManualSyncStreamSummary),
+    attemptedCount: numberValue(value.attemptedCount ?? value.AttemptedCount),
+    createdCount: numberValue(value.createdCount ?? value.CreatedCount),
+    duplicateCount: numberValue(value.duplicateCount ?? value.DuplicateCount),
+    invalidCount: numberValue(value.invalidCount ?? value.InvalidCount),
+    quarantinedCount: numberValue(value.quarantinedCount ?? value.QuarantinedCount),
+    errorCount: numberValue(value.errorCount ?? value.ErrorCount),
+    watermark: stringValue(value.watermark ?? value.Watermark),
+    retryEligibleCount: numberValue(value.retryEligibleCount ?? value.RetryEligibleCount),
+    sanitizedErrors: arrayValue(value.sanitizedErrors ?? value.SanitizedErrors).map((item) => stringValue(item)),
+  };
+}
+
+function normalizeManualSyncStreamSummary(raw: unknown): ManualSyncStreamSummary {
+  const value = objectValue(raw);
+  return {
+    id: stringValue(value.id ?? value.ID),
+    attemptedCount: numberValue(value.attemptedCount ?? value.AttemptedCount),
+  };
+}
+
+function sanitizeManualSyncResult(result: ManualSyncResult, sensitiveValues: string[] = []): ManualSyncResult {
+  return {
+    ...result,
+    status: sanitizeDisplayText(result.status, sensitiveValues),
+    outcome: sanitizeDisplayText(result.outcome, sensitiveValues),
+    visibleStatus: sanitizeDisplayText(result.visibleStatus, sensitiveValues),
+    progress: {
+      ...result.progress,
+      status: sanitizeDisplayText(result.progress.status, sensitiveValues),
+      streamContext: sanitizeDisplayText(result.progress.streamContext, sensitiveValues),
+      latestError: sanitizeDisplayText(result.progress.latestError, sensitiveValues),
+    },
+    history: {
+      ...result.history,
+      id: sanitizeDisplayText(result.history.id, sensitiveValues),
+      outcome: sanitizeDisplayText(result.history.outcome, sensitiveValues),
+      sourceSummaries: result.history.sourceSummaries.map((summary) => ({
+        ...summary,
+        id: sanitizeDisplayText(summary.id, sensitiveValues),
+      })),
+      watermark: sanitizeDisplayText(result.history.watermark, sensitiveValues),
+      sanitizedErrors: result.history.sanitizedErrors.map((value) => sanitizeDisplayText(value, sensitiveValues)),
+    },
+    blockers: result.blockers.map((value) => sanitizeDisplayText(value, sensitiveValues)),
+    recoveryActions: result.recoveryActions.map((value) => sanitizeDisplayText(value, sensitiveValues)),
+    sanitizedDiagnostics: result.sanitizedDiagnostics.map((value) => sanitizeDisplayText(value, sensitiveValues)),
+    currentWatermark: sanitizeDisplayText(result.currentWatermark, sensitiveValues),
+    retryEligibleWork: result.retryEligibleWork.map((value) => sanitizeDisplayText(value, sensitiveValues)),
   };
 }
 

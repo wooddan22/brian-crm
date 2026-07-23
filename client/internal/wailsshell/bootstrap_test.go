@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
 	"salesdeal/client/internal/appshell"
 	"salesdeal/client/internal/appstate"
 	"salesdeal/client/internal/appui"
+	"salesdeal/client/internal/manualsync"
+	"salesdeal/client/internal/syncengine"
 )
 
 func TestNewDesktopRuntimeBuildsPresenterWithTemporaryLocalBoundaries(t *testing.T) {
@@ -50,6 +53,57 @@ func TestNewDesktopRuntimeBuildsPresenterWithTemporaryLocalBoundaries(t *testing
 	}
 	if _, err := os.Stat(statePath); err != nil {
 		t.Fatalf("state sqlite path was not initialized at %q: %v", statePath, err)
+	}
+}
+
+func TestNewDesktopRuntimeIncludesExactlyOneAppleMailManualSyncSourceRunner(t *testing.T) {
+	t.Parallel()
+
+	runtime, err := NewDesktopRuntime(context.Background(), BootstrapOptions{
+		ConfigDir:   filepath.Join(t.TempDir(), "config"),
+		StatePath:   filepath.Join(t.TempDir(), "state", "app-state.sqlite"),
+		UseKeychain: false,
+	})
+	if err != nil {
+		t.Fatalf("NewDesktopRuntime() error = %v", err)
+	}
+
+	evidence := runtime.ManualSyncWiringEvidence()
+	if evidence.SourceRunnerCount != 1 {
+		t.Fatalf("SourceRunnerCount = %d, want 1", evidence.SourceRunnerCount)
+	}
+	if !reflect.DeepEqual(evidence.SourceNames, []syncengine.SourceName{syncengine.SourceAppleMail}) {
+		t.Fatalf("SourceNames = %#v, want Apple Mail only", evidence.SourceNames)
+	}
+}
+
+func TestNewDesktopRuntimeManualSyncWiringEvidenceUsesProductionDependencies(t *testing.T) {
+	t.Parallel()
+
+	runtime, err := NewDesktopRuntime(context.Background(), BootstrapOptions{
+		ConfigDir:   filepath.Join(t.TempDir(), "config"),
+		StatePath:   filepath.Join(t.TempDir(), "state", "app-state.sqlite"),
+		UseKeychain: false,
+	})
+	if err != nil {
+		t.Fatalf("NewDesktopRuntime() error = %v", err)
+	}
+
+	evidence := runtime.ManualSyncWiringEvidence()
+	want := manualsync.Wiring{
+		SourceRunnerFactory: "syncengine.NewAppleMailSourceAdapter",
+		AppleMailAdapter:    "production",
+		CloudSyncClient:     "production",
+		APIURLConfig:        "production",
+		TokenStore:          "production",
+		WatermarkStore:      "durable",
+	}
+	if evidence.Wiring != want {
+		t.Fatalf("Wiring = %#v, want %#v", evidence.Wiring, want)
+	}
+	if !evidence.BuiltWithAPIURLConfig || !evidence.BuiltWithTokenProvider ||
+		!evidence.BuiltWithCloudSyncClient || !evidence.BuiltWithDurableWatermarkStore {
+		t.Fatalf("Evidence = %#v, want production API URL, token, cloud, and durable watermark evidence", evidence)
 	}
 }
 

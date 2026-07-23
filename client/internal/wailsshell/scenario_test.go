@@ -36,8 +36,11 @@ func TestRunScenarioHandlesEveryWailsShellAction(t *testing.T) {
 			name:     "manual sync",
 			scenario: Scenario{Action: ActionManualSync},
 			assert: func(t *testing.T, outcome Outcome) {
-				if !outcome.ManualSyncVisible || !outcome.ManualSyncPlaceholder {
-					t.Fatalf("manual sync = visible:%v placeholder:%v, want visible placeholder", outcome.ManualSyncVisible, outcome.ManualSyncPlaceholder)
+				if !outcome.ManualSyncVisible || outcome.ManualSyncPlaceholder {
+					t.Fatalf("manual sync = visible:%v placeholder:%v, want visible real command result", outcome.ManualSyncVisible, outcome.ManualSyncPlaceholder)
+				}
+				if outcome.ManualSyncStatus == "" || !outcome.ManualSyncRejected {
+					t.Fatalf("manual sync status=%q rejected=%v, want real blocked command result", outcome.ManualSyncStatus, outcome.ManualSyncRejected)
 				}
 				if outcome.ScanWork != 0 || outcome.ExtractWork != 0 || outcome.UploadWork != 0 || outcome.ScheduledSyncWork != 0 {
 					t.Fatalf("manual sync work counters = %#v, want all zero", outcome)
